@@ -1,14 +1,15 @@
-# livesnap: forkless Redis snapshots
+# livesnap: forkless Redis snapshots with bpf_fault
 
 A Redis module that snapshots the server's memory without `fork()`. It
 write-protects the heap, streams it to an image file from a background
 thread while Redis keeps serving, and saves each page's old contents the
-first time Redis writes it. The mechanisms below write the same image
-format, so they can be compared:
+first time Redis writes it. Three ways of preserving those pages are built
+in, so they can be compared on the same image format:
 
 | Mode | Mechanism |
 |---|---|
-| `uffd` | userfaultfd write protection: a handler thread copies the page and un-protects it while the writer waits. Pages discarded mid-snapshot are lost (`EVENT_REMOVE` arrives after the fact), so jemalloc's decay is turned off for the snapshot. |
+| `bpf` | `bpf_fault` write protection: a BPF program copies the old page into a ring buffer in the faulting thread, which never blocks. Its `handle_remove` callback also saves pages jemalloc discards (`MADV_DONTNEED`/`MADV_FREE`, `munmap`) before they are freed. |
+| `uffd` | userfaultfd write protection: a handler thread copies the page and un-protects it while the writer waits. Pages discarded mid-snapshot are lost (`EVENT_REMOVE` arrives after the fact). |
 | `fork` | `RedisModule_Fork`: the child writes the same raw image (copy-on-write). |
 | `sync` | stop the world and write everything (reference). |
 
@@ -23,12 +24,18 @@ exists to compare snapshot mechanisms, not to replace RDB.
 - `backend_uffd.c`: the userfaultfd backend. A backend fills in
   `struct snap_backend` (`livesnap.h`): prepare, register, protect,
   drain captured pages, tear down.
+- `backend_bpf.c`, `snap.bpf.c`: the bpf_fault backend and its BPF
+  program.
 - `snapcmp.c`: compares two images page by page.
 
 ## Requirements
 
-- A kernel with userfaultfd write protection and
-  `UFFD_FEATURE_WP_UNPOPULATED` (6.4+). Root, or unprivileged userfaultfd.
+- The bpf-fault kernel built from the `bpf-fault-remove` branch
+  (`handle_remove`, `BPF_FAULT_FLAG_WP_UNPOPULATED`, the WP-fault retry and
+  `wp_seq` fixes), and its libbpf and bpftool in `/usr/local`
+  (`install_kernel.sh` in the bpf-fault artifact).
+- clang, libelf, zlib. Root, or `CAP_BPF` + `CAP_PERFMON` + unprivileged
+  userfaultfd.
 
 ## Build
 
@@ -36,13 +43,17 @@ exists to compare snapshot mechanisms, not to replace RDB.
 make            # livesnap.so and snapcmp; LINUX= points at the kernel tree
 ```
 
+The BPF program is compiled against the running kernel's BTF, so build on
+the bpf-fault kernel.
+
 ## Use
 
 ```
 redis-server --loadmodule ./livesnap.so [BUF <MiB>] [THREADS <n>]
 
-LIVESNAP START <uffd|fork|sync> <image-path>
-               [THREADS n] [VERIFY <oracle-path>] [NOUNPOP]
+LIVESNAP START <bpf|uffd|fork|sync> <image-path>
+               [THREADS n] [VERIFY <oracle-path>]
+               [NOREMOVE] [NOUNPOP] [NOPURGE]
 LIVESNAP STATUS
 ```
 
@@ -51,19 +62,24 @@ LIVESNAP STATUS
   (default 1).
 - `VERIFY`: also write a stop-the-world image at the same freeze point;
   `snapcmp IMAGE ORACLE [-v]` compares the two page by page.
-- `NOUNPOP`: do not protect unpopulated pages (a negative control for the
-  tests).
+- `NOREMOVE`, `NOUNPOP`: disable `handle_remove` / protection of unpopulated
+  pages (negative controls for the tests). `NOPURGE`: also turn jemalloc's
+  decay off for a bpf snapshot; a uffd snapshot always turns it off for its
+  duration, since uffd cannot save purged pages.
 - `STATUS` returns the phase (`idle`, `running`, `scan_done`, `done`,
   `failed`) and timing and counter fields.
 
 ## How a snapshot runs
 
-1. **Start** (in the command): create the userfaultfd, parse
-   `/proc/self/maps`, register the heap ranges.
+1. **Start** (in the command): attach the BPF link (or create the
+   userfaultfd), parse `/proc/self/maps`, register the heap ranges.
 2. **Freeze** (main thread, between commands): protect the whole heap on
    `THREADS` threads.
 3. **Scan** (background thread, 2 MiB chunks): drain saved pages to the
    image, write resident pages not yet saved, un-protect the chunk. A page
    saved before the scanner reaches it is skipped; one saved later
    overwrites the scanner's copy.
-4. **Finish**: `fdatasync`, write the header.
+4. **Finish**: `fdatasync`, write the header, release the link on the
+   scanner thread.
+
+Benchmarks and tests: `tests/bpf-fault-bench/`.

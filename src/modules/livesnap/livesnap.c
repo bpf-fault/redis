@@ -2,8 +2,8 @@
 /*
  * livesnap: forkless live memory snapshots of a running Redis, as a module.
  *
- *   LIVESNAP START <sync|fork|uffd> <path> [VERIFY <oracle-path>]
- *                  [NOUNPOP] [THREADS n]
+ *   LIVESNAP START <sync|fork|uffd|bpf> <path> [VERIFY <oracle-path>]
+ *                  [NOREMOVE] [NOUNPOP] [NOPURGE] [THREADS n]
  *   LIVESNAP STATUS
  *
  * The snapshot is a raw image of the process's private writable memory:
@@ -14,6 +14,7 @@
  *   sync  stop-the-world: write everything, then reply.
  *   fork  fork a child (RedisModule_Fork) that writes the image (COW).
  *   uffd  live, userfaultfd write protection (backend_uffd.c).
+ *   bpf   live, bpf_fault write protection (backend_bpf.c).
  *
  * Live modes write-protect the heap at the freeze (THREADS n: on n threads;
  * default: the module's THREADS load argument, default 1), and a scanner
@@ -50,6 +51,7 @@
 
 struct state *S;
 char *mapsbuf;
+static char *zero_page;			/* MAP_SHARED, read-only use */
 static RedisModuleTimerID timer_id;
 static int (*je_mallctl_p)(const char *, void *, size_t *, void *, size_t);
 
@@ -58,6 +60,7 @@ static const char *phase_names[] = { "idle", "running", "scan_done", "done",
 				     "failed" };
 static const struct snap_backend *backends[] = {
 	&uffd_backend,
+	&bpf_backend,
 };
 
 u64 now_ns(void)
@@ -261,7 +264,8 @@ int read_maps(size_t *lenp)
  * Build the region table.  Only private writable mappings: anonymous ones
  * (incl. [heap] and [anon:...]) are write-protected and streamed, the
  * executable's file-backed .data is copied at freeze.  Our own state,
- * buffers and thread stacks are MAP_SHARED (rw-s) and thus excluded.
+ * buffers and thread stacks are MAP_SHARED (rw-s) and thus excluded; a
+ * backend's own rw-p mapping (S->exclude_*) is excluded by address.
  */
 static int parse_regions(void)
 {
@@ -300,6 +304,9 @@ static int parse_regions(void)
 		else if (!strcmp(path, S->exe))
 			kind = RK_COPY;
 		else
+			goto next;
+		if (S->exclude_len && a <= S->exclude_start &&
+		    S->exclude_start < b)
 			goto next;
 		if (S->nregions == SNAP_MAX_REGIONS)
 			return -E2BIG;
@@ -403,7 +410,11 @@ void apply_rec(const struct snap_rec *h, const void *data)
 	struct region *rg = find_wp(h->addr);
 	u64 idx, off;
 
-	S->st.rec_wp++;
+	switch (h->src) {
+	case SRC_WP: S->st.rec_wp++; break;
+	case SRC_REMOVE: S->st.rec_remove++; break;
+	case SRC_UNMAP: S->st.rec_unmap++; break;
+	}
 	if (!rg) {
 		S->st.rec_unknown++;
 		return;
@@ -416,8 +427,15 @@ void apply_rec(const struct snap_rec *h, const void *data)
 	}
 	bit_set(idx);
 	off = rg->file_off + (h->addr - rg->start);
-	pwrite_all(S->img_fd, data, PS, off);
-	S->st.bytes_written += PS;
+	if (h->kind == REC_DATA) {
+		pwrite_all(S->img_fd, data, PS, off);
+		S->st.bytes_written += PS;
+	} else if (h->kind == REC_ZERO) {
+		S->st.rec_zero++;
+		pwrite_all(S->img_fd, zero_page, PS, off);
+	} else {
+		S->st.rec_lost++;
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -454,7 +472,7 @@ static void scan(void)
 
 	t0 = now_ns();
 	fdatasync(S->img_fd);
-	write_header(S->img_fd, true);
+	write_header(S->img_fd, S->st.rec_lost == 0 && S->st.drops == 0);
 	fdatasync(S->img_fd);
 	S->st.sync_ns = now_ns() - t0;
 	S->st.total_ns = now_ns() - S->freeze_t0;
@@ -472,6 +490,12 @@ static void *scanner_main(void *arg)
 			return NULL;
 		seen = S->go_seq;
 		scan();
+		if (S->be->release) {
+			u64 t0 = now_ns();
+
+			S->be->release();
+			S->st.release_ns = now_ns() - t0;
+		}
 		__atomic_store_n(&S->phase, PH_SCAN_DONE, __ATOMIC_RELEASE);
 	}
 }
@@ -689,14 +713,22 @@ static void timer_cb(RedisModuleCtx *ctx, void *data)
 		teardown_live();
 		close(S->img_fd);
 		S->img_fd = -1;
-		S->phase = PH_DONE;
+		S->phase = (S->st.rec_lost || S->st.drops) ? PH_FAILED : PH_DONE;
+		if (S->phase == PH_FAILED)
+			snprintf(S->err, sizeof(S->err),
+				 "pre-images lost: %llu lost, %llu dropped",
+				 (unsigned long long)S->st.rec_lost,
+				 (unsigned long long)S->st.drops);
 		RedisModule_Log(ctx, "notice",
 			"livesnap %s done: total %.1f ms, wp %llu pages, "
-			"captured %llu dup %llu",
+			"captured wp %llu rm %llu unmap %llu dup %llu drops %llu",
 			mode_name(), S->st.total_ns / 1e6,
 			(unsigned long long)S->st.wp_pages,
 			(unsigned long long)S->st.rec_wp,
-			(unsigned long long)S->st.rec_dup);
+			(unsigned long long)S->st.rec_remove,
+			(unsigned long long)S->st.rec_unmap,
+			(unsigned long long)S->st.rec_dup,
+			(unsigned long long)S->st.drops);
 		return;
 	}
 	if (S->phase == PH_RUNNING)
@@ -735,8 +767,10 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 		return RedisModule_ReplyWithError(ctx, "ERR unknown mode");
 	snprintf(S->path, sizeof(S->path), "%s",
 		 RedisModule_StringPtrLen(argv[3], NULL));
-	S->verify = S->nounpop = false;
+	S->verify = S->nounpop = S->nopurge = false;
 	S->fz_threads = 0;		/* 0: not given, see below */
+	if (S->be && S->be->option)
+		S->be->option(NULL);
 	for (int i = 4; i < argc; i++) {
 		const char *o = RedisModule_StringPtrLen(argv[i], NULL);
 
@@ -746,6 +780,8 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 				 RedisModule_StringPtrLen(argv[++i], NULL));
 		} else if (!strcasecmp(o, "NOUNPOP")) {
 			S->nounpop = true;
+		} else if (!strcasecmp(o, "NOPURGE")) {
+			S->nopurge = true;
 		} else if (!strcasecmp(o, "THREADS") && i + 1 < argc) {
 			long long n;
 
@@ -754,7 +790,7 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 				return RedisModule_ReplyWithError(ctx,
 					"ERR THREADS must be 1..32");
 			S->fz_threads = n;
-		} else {
+		} else if (!S->be || !S->be->option || !S->be->option(o)) {
 			return RedisModule_ReplyWithError(ctx, "ERR bad option");
 		}
 	}
@@ -776,7 +812,7 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 
 	/* --- prepare (may allocate) --- */
 	if (S->mode == M_LIVE) {
-		if (!S->be->saves_discarded)
+		if (!S->be->saves_discarded || S->nopurge)
 			purge_set(true);
 		ret = S->be->prepare();
 		if (ret) {
@@ -895,6 +931,7 @@ static int status_cmd(RedisModuleCtx *ctx)
 		{ "oracle_us", s->oracle_ns / 1000 },
 		{ "register_us", s->register_ns / 1000 },
 		{ "wp_us", s->wp_ns / 1000 },
+		{ "release_us", s->release_ns / 1000 },
 		{ "freeze_threads", (u64)S->fz_threads },
 		{ "fork_us", s->fork_ns / 1000 },
 		{ "total_us", s->total_ns / 1000 },
@@ -910,8 +947,13 @@ static int status_cmd(RedisModuleCtx *ctx)
 		{ "skipped_captured", s->skipped_captured },
 		{ "nonresident_pages", s->nonresident_pages },
 		{ "rec_wp", s->rec_wp },
+		{ "rec_remove", s->rec_remove },
+		{ "rec_unmap", s->rec_unmap },
+		{ "rec_zero", s->rec_zero },
+		{ "rec_lost", s->rec_lost },
 		{ "rec_dup", s->rec_dup },
 		{ "rec_unknown", s->rec_unknown },
+		{ "drops", s->drops },
 		{ "uffd_faults", s->uffd_faults },
 		{ "uffd_remove_events", s->uffd_remove_ev },
 		{ "uffd_unmap_events", s->uffd_unmap_ev },
@@ -975,7 +1017,8 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv,
 
 	S = shmalloc(sizeof(*S), true);
 	mapsbuf = shmalloc(MAPSBUF_SZ, true);
-	if (!S || !mapsbuf)
+	zero_page = shmalloc(PS, true);
+	if (!S || !mapsbuf || !zero_page)
 		return REDISMODULE_ERR;
 	S->mode = -1;
 	S->img_fd = -1;

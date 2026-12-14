@@ -42,6 +42,7 @@ struct stats {
 	u64 cmd_ns;		/* whole START command (main thread busy) */
 	u64 freeze_ns;		/* parse..WP enable, excluding the oracle */
 	u64 maps_ns, copy_ns, oracle_ns, register_ns, wp_ns, fork_ns;
+	u64 release_ns;		/* backend release (scanner thread) */
 	/* background */
 	u64 total_ns;		/* freeze start .. image durable */
 	u64 scan_ns, sync_ns;
@@ -54,6 +55,9 @@ struct stats {
 	u64 uffd_faults, uffd_remove_ev, uffd_unmap_ev, stage_full_spins;
 	u64 wp_eagain;		/* WP retried: event in flight */
 	u64 resolve_eagain;	/* handler resolve hit EAGAIN: woke instead */
+	/* bpf backend */
+	u64 rec_remove, rec_unmap, rec_zero, rec_lost;
+	u64 drops;		/* ring buffer full: pre-image lost */
 };
 
 /*
@@ -69,6 +73,8 @@ struct snap_backend {
 	/* pages discarded mid-snapshot are saved; else purging is turned off */
 	bool saves_discarded;
 	int (*init)(RedisModuleCtx *ctx);
+	/* backend START option: true if consumed; NULL resets (may be NULL) */
+	bool (*option)(const char *opt);
 	/* START, before the freeze: may allocate */
 	int (*prepare)(void);
 	int (*register_range)(u64 start, u64 len);
@@ -76,10 +82,13 @@ struct snap_backend {
 	int (*protect)(u64 start, u64 len, bool enable);
 	/* apply captured pre-images with apply_rec() (scanner thread) */
 	void (*drain)(void);
+	/* scanner thread, scan done: release what is slow to (may be NULL) */
+	void (*release)(void);
 	void (*teardown)(void);
 };
 
 extern const struct snap_backend uffd_backend;
+extern const struct snap_backend bpf_backend;
 
 struct state {
 	volatile int phase;
@@ -88,7 +97,7 @@ struct state {
 
 	int mode;
 	const struct snap_backend *be;	/* M_LIVE */
-	bool verify, nounpop;
+	bool verify, nounpop, nopurge;
 	char path[PATH_MAX], oracle[PATH_MAX], exe[PATH_MAX], err[256];
 	int img_fd;
 	u64 freeze_t0;
@@ -101,6 +110,8 @@ struct state {
 	/* coalesced WP ranges, for registration */
 	u64 rng_start[SNAP_MAX_REGIONS], rng_len[SNAP_MAX_REGIONS];
 	u32 nrng;
+	/* a backend mapping in rw-p memory that is not part of the image */
+	u64 exclude_start, exclude_len;
 
 	u64 *bitmap;			/* captured pre-images, per WP page */
 	u64 bitmap_bytes;
