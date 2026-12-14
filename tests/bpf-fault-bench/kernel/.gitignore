@@ -1,0 +1,7 @@
+vmlinux.h
+*.bpf.o
+*.skel.h
+rmtest
+racetest
+wpbench
+faultbench
