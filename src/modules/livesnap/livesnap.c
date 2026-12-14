@@ -4,6 +4,7 @@
  *
  *   LIVESNAP START <sync|fork|uffd|bpf> <path> [VERIFY <oracle-path>]
  *                  [NOREMOVE] [NOUNPOP] [NOPURGE] [THREADS n]
+ *                  [PRE [ROUNDS n]]
  *   LIVESNAP STATUS
  *
  * The snapshot is a raw image of the process's private writable memory:
@@ -26,6 +27,17 @@
  * Either way the image slot ends up holding the contents at freeze time.
  * The backend only decides how pages are protected and how pre-images are
  * captured (struct snap_backend).
+ *
+ * PRE: write-protect the heap *before* the freeze, while Redis keeps
+ * running.  During this pre-protect phase the backend only records which
+ * pages were written (or discarded) and lets the write through; a few
+ * rounds re-protect the recorded pages.  The command returns at once; the
+ * freeze then happens in a timer callback (a command boundary on the main
+ * thread): switch the backend to capture mode, re-protect only the pages
+ * written since the last round, and protect any mapping that appeared (or
+ * was replaced) since the start.  The freeze then costs O(pages dirtied
+ * recently) instead of O(heap).  With PRE, THREADS defaults to 1: the
+ * background protect competes with Redis for its CPUs.
  *
  * VERIFY additionally writes a stop-the-world image at the same freeze
  * point; snapcmp then compares the two byte for byte.
@@ -57,7 +69,7 @@ static int (*je_mallctl_p)(const char *, void *, size_t *, void *, size_t);
 
 static const char *mode_names[] = { "sync", "fork" };
 static const char *phase_names[] = { "idle", "running", "scan_done", "done",
-				     "failed" };
+				     "failed", "pre" };
 static const struct snap_backend *backends[] = {
 	&uffd_backend,
 	&bpf_backend,
@@ -403,6 +415,121 @@ static struct region *find_wp(u64 addr)
 }
 
 /* ------------------------------------------------------------------ */
+/* PRE: dirty tracking over the ranges registered at START             */
+
+static int find_prer(u64 addr)
+{
+	int lo = 0, hi = (int)S->nprer - 1;
+
+	while (lo <= hi) {
+		int mid = (lo + hi) / 2;
+
+		if (addr < S->prer_start[mid])
+			hi = mid - 1;
+		else if (addr >= S->prer_start[mid] + S->prer_len[mid])
+			lo = mid + 1;
+		else
+			return mid;
+	}
+	return -1;
+}
+
+/* A page in a START range was written or discarded: re-protect it. */
+void mark_dirty(u64 addr)
+{
+	int i = find_prer(addr);
+	u64 b;
+
+	if (i < 0)
+		return;
+	b = S->prer_bit[i] + (addr - S->prer_start[i]) / PS;
+	__atomic_fetch_or(&S->dirty[b >> 6], 1ULL << (b & 63),
+			  __ATOMIC_RELEASE);
+}
+
+/* A START range saw an unmap: the freeze re-registers and fully protects it. */
+void mark_suspect(u64 addr)
+{
+	int i = find_prer(addr);
+
+	if (i >= 0)
+		__atomic_store_n(&S->prer_suspect[i], 1, __ATOMIC_RELEASE);
+}
+
+/*
+ * Turn the dirty bitmap into WP pieces (and clear it).  Runs separated by
+ * at most DIRTY_GAP clean pages are merged: re-protecting a page that is
+ * still protected only costs a page-table walk.  Returns dirty pages.
+ */
+static u64 collect_dirty(void)
+{
+	u64 pages = 0;
+
+	S->npieces = 0;
+	for (u32 r = 0; r < S->nprer; r++) {
+		u64 base = S->prer_bit[r], n = S->prer_len[r] / PS;
+		u64 run_s = 0, run_e = 0;	/* page indices, [s, e) */
+		bool have = false;
+
+		for (u64 i = 0; i < n;) {
+			u64 b = base + i, w;
+
+			if ((b & 63) == 0 && i + 64 <= n) {
+				w = __atomic_exchange_n(&S->dirty[b >> 6], 0,
+							__ATOMIC_ACQ_REL);
+				if (!w) {
+					i += 64;
+					continue;
+				}
+				/* expand the word bit by bit below */
+				for (int k = 0; k < 64; k++)
+					if (w & (1ULL << k)) {
+						u64 pg = i + k;
+
+						pages++;
+						if (have && pg <= run_e + DIRTY_GAP) {
+							run_e = pg + 1;
+						} else {
+							if (have && S->npieces < FZ_MAX_PIECES) {
+								S->piece_start[S->npieces] = S->prer_start[r] + run_s * PS;
+								S->piece_len[S->npieces++] = (run_e - run_s) * PS;
+							}
+							run_s = pg;
+							run_e = pg + 1;
+							have = true;
+						}
+					}
+				i += 64;
+				continue;
+			}
+			w = __atomic_fetch_and(&S->dirty[b >> 6],
+					       ~(1ULL << (b & 63)),
+					       __ATOMIC_ACQ_REL);
+			if (w & (1ULL << (b & 63))) {
+				pages++;
+				if (have && i <= run_e + DIRTY_GAP) {
+					run_e = i + 1;
+				} else {
+					if (have && S->npieces < FZ_MAX_PIECES) {
+						S->piece_start[S->npieces] = S->prer_start[r] + run_s * PS;
+						S->piece_len[S->npieces++] = (run_e - run_s) * PS;
+					}
+					run_s = i;
+					run_e = i + 1;
+					have = true;
+				}
+			}
+			i++;
+		}
+		if (have && S->npieces < FZ_MAX_PIECES) {
+			S->piece_start[S->npieces] = S->prer_start[r] + run_s * PS;
+			S->piece_len[S->npieces++] = (run_e - run_s) * PS;
+		}
+	}
+	return pages;
+}
+
+/* ------------------------------------------------------------------ */
 /* Captured pre-images                                                 */
 
 void apply_rec(const struct snap_rec *h, const void *data)
@@ -478,6 +605,7 @@ static void scan(void)
 	S->st.total_ns = now_ns() - S->freeze_t0;
 }
 
+static void pre_work(void);
 
 static void *scanner_main(void *arg)
 {
@@ -489,6 +617,10 @@ static void *scanner_main(void *arg)
 		if (S->stop)
 			return NULL;
 		seen = S->go_seq;
+		if (S->task == TASK_PRE) {
+			pre_work();
+			continue;
+		}
 		scan();
 		if (S->be->release) {
 			u64 t0 = now_ns();
@@ -589,8 +721,15 @@ static void fz_work(void)
 		if (i >= S->npieces)
 			return;
 		ret = S->be->protect(S->piece_start[i], S->piece_len[i], true);
-		if (ret)
+		if (ret && S->fz_tolerant) {
+			u32 k = __atomic_fetch_add(&S->fz_nerr, 1,
+						   __ATOMIC_RELAXED);
+
+			if (k < FZ_MAX_ERR)
+				S->fz_err_idx[k] = i;
+		} else if (ret) {
 			S->fz_err = ret;
+		}
 	}
 }
 
@@ -615,9 +754,11 @@ static void *fz_main(void *arg)
 }
 
 /* Write-protect S->piece_* on fz_threads threads; wait for completion. */
-static void run_pieces(void)
+static void run_pieces(bool tolerant)
 {
+	S->fz_tolerant = tolerant;
 	S->fz_err = 0;
+	S->fz_nerr = 0;
 	S->fz_next = 0;
 	if (S->fz_threads <= 1 || S->npieces < 2) {
 		fz_work();
@@ -632,6 +773,15 @@ static void run_pieces(void)
 		if (!p)
 			break;
 		futex_wait(&S->fz_pending, p);
+	}
+}
+
+static void add_pieces(u64 start, u64 len)
+{
+	for (u64 o = 0; o < len && S->npieces < FZ_MAX_PIECES; o += FZ_PIECE) {
+		S->piece_start[S->npieces] = start + o;
+		S->piece_len[S->npieces++] = len - o < FZ_PIECE ? len - o :
+								  FZ_PIECE;
 	}
 }
 
@@ -663,12 +813,298 @@ static int protect_all(void)
 						   S->rng_len[i] - o : FZ_PIECE;
 			S->npieces++;
 		}
-	run_pieces();
+	run_pieces(false);
 	S->st.wp_ns = now_ns() - t0;
 	if (S->fz_err) {
 		set_err("write-protect", -S->fz_err);
 		return S->fz_err;
 	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* PRE                                                                 */
+
+/*
+ * Background (scanner thread): protect everything that was registered at
+ * START, then re-protect what the backend recorded as dirty, a few rounds,
+ * while Redis runs.  Errors (a range unmapped meanwhile) mark the range
+ * suspect: the freeze re-registers and fully protects it.
+ */
+static void pre_work(void)
+{
+	u64 t0 = now_ns();
+
+	S->npieces = 0;
+	for (u32 r = 0; r < S->nprer; r++)
+		add_pieces(S->prer_start[r], S->prer_len[r]);
+	run_pieces(true);
+	for (u32 k = 0; k < S->fz_nerr && k < FZ_MAX_ERR; k++)
+		mark_suspect(S->piece_start[S->fz_err_idx[k]]);
+	S->st.pre_errors += S->fz_nerr;
+	S->st.pre_wp_ns = now_ns() - t0;
+
+	for (int round = 0; round < S->pre_rounds_max; round++) {
+		u64 pages;
+
+		S->be->dirty_begin();
+		pages = collect_dirty();
+		if (S->be->dirty_end)
+			S->be->dirty_end();
+		if (!pages)
+			break;
+		run_pieces(true);
+		for (u32 k = 0; k < S->fz_nerr && k < FZ_MAX_ERR; k++)
+			mark_suspect(S->piece_start[S->fz_err_idx[k]]);
+		S->st.pre_errors += S->fz_nerr;
+		S->st.pre_rounds++;
+		S->st.pre_dirty_pages += pages;
+		if (pages < PRE_STOP_PAGES)
+			break;
+	}
+	S->pre_end = now_ns();
+	S->st.pre_ns = S->pre_end - S->pre_t0;
+	__atomic_store_n(&S->pre_done, 1, __ATOMIC_RELEASE);
+}
+
+/* Smallest START range start > addr, or ~0. */
+static u64 next_prer_start(u64 addr)
+{
+	int lo = 0, hi = (int)S->nprer - 1;
+	u64 best = ~0ULL;
+
+	while (lo <= hi) {
+		int mid = (lo + hi) / 2;
+
+		if (S->prer_start[mid] > addr) {
+			best = S->prer_start[mid];
+			hi = mid - 1;
+		} else {
+			lo = mid + 1;
+		}
+	}
+	return best;
+}
+
+/*
+ * Parts of [a, b) not covered by a clean (non-suspect) START range: new
+ * mappings, or ranges that saw an unmap or a WP error since START.  They
+ * are registered (idempotent for registered VMAs) and fully protected.
+ */
+static void add_uncovered(u64 a, u64 b)
+{
+	while (a < b) {
+		int i = find_prer(a);
+		u64 e;
+
+		if (i >= 0) {
+			e = S->prer_start[i] + S->prer_len[i];
+			e = e < b ? e : b;
+			if (!S->prer_suspect[i]) {
+				a = e;
+				continue;
+			}
+		} else {
+			e = next_prer_start(a);
+			e = e < b ? e : b;
+		}
+		if (S->nfseg && S->fseg_start[S->nfseg - 1] +
+				S->fseg_len[S->nfseg - 1] == a)
+			S->fseg_len[S->nfseg - 1] += e - a;
+		else if (S->nfseg < 2 * SNAP_MAX_REGIONS) {
+			S->fseg_start[S->nfseg] = a;
+			S->fseg_len[S->nfseg++] = e - a;
+		}
+		a = e;
+	}
+}
+
+/* Current (freeze-time) WP range containing addr, or -1. */
+static int find_rng(u64 addr)
+{
+	int lo = 0, hi = (int)S->nrng - 1;
+
+	while (lo <= hi) {
+		int mid = (lo + hi) / 2;
+
+		if (addr < S->rng_start[mid])
+			hi = mid - 1;
+		else if (addr >= S->rng_start[mid] + S->rng_len[mid])
+			lo = mid + 1;
+		else
+			return mid;
+	}
+	return -1;
+}
+
+static int oracle_dump(void);
+
+/*
+ * Freeze (main thread, timer callback = command boundary).  Returns 0 or a
+ * negative errno with S->err set.
+ */
+static int do_freeze(void)
+{
+	u64 t0, pages;
+	u32 nd, nfull = 0;
+	int ret;
+
+	S->freeze_t0 = t0 = now_ns();
+	S->st.wait_ns = t0 - S->pre_end;
+
+	/* 1. switch the backend to capture mode */
+	ret = S->be->capture();
+	if (ret) {
+		set_err("flip", -ret);
+		return ret;
+	}
+	S->st.flip_ns = now_ns() - t0;
+
+	/* 2. current layout */
+	t0 = now_ns();
+	ret = parse_regions();
+	if (ret) {
+		set_err("parse maps", -ret);
+		return ret;
+	}
+	S->st.maps_ns = now_ns() - t0;
+	S->img_fd = open_image(S->path);
+	if (S->img_fd < 0) {
+		ret = S->img_fd;
+		set_err("open image", -ret);
+		return ret;
+	}
+
+	/* 3. what to protect: new/suspect parts fully, else dirty pages */
+	t0 = now_ns();
+	S->nfseg = 0;
+	for (u32 j = 0; j < S->nrng; j++) {
+		S->full[j] = false;
+		add_uncovered(S->rng_start[j], S->rng_start[j] + S->rng_len[j]);
+	}
+	for (u32 k = 0; k < S->nfseg; k++) {
+		ret = S->be->register_range(S->fseg_start[k], S->fseg_len[k]);
+		if (ret) {
+			set_err("register", -ret);
+			return ret;
+		}
+		nfull++;
+		S->st.fz_full_pages += S->fseg_len[k] / PS;
+	}
+	S->st.fz_full_ranges = nfull;
+	S->st.register_ns = now_ns() - t0;
+
+	t0 = now_ns();
+	S->be->dirty_begin();	/* last records */
+	pages = collect_dirty();
+	if (S->be->dirty_end)
+		S->be->dirty_end();
+	/* keep dirty pieces that lie in a current, not-fully-protected range */
+	nd = 0;
+	for (u32 k = 0; k < S->npieces; k++) {
+		int j = find_rng(S->piece_start[k]);
+		u64 end;
+
+		if (j < 0)
+			continue;
+		end = S->rng_start[j] + S->rng_len[j];
+		S->piece_start[nd] = S->piece_start[k];
+		S->piece_len[nd] = S->piece_start[k] + S->piece_len[k] > end ?
+				   end - S->piece_start[k] : S->piece_len[k];
+		nd++;
+	}
+	S->npieces = nd;
+	S->st.fz_dirty_pages = pages;
+	for (u32 k = 0; k < S->nfseg; k++)
+		add_pieces(S->fseg_start[k], S->fseg_len[k]);
+	S->st.fz_pieces = S->npieces;
+	run_pieces(true);
+	/*
+	 * A dirty piece that fails is in a mapping created at the same
+	 * address after START (not registered): protect its whole range.
+	 */
+	for (u32 k = 0; k < S->fz_nerr && k < FZ_MAX_ERR; k++) {
+		int j = find_rng(S->piece_start[S->fz_err_idx[k]]);
+
+		if (j < 0)
+			continue;	/* unmapped meanwhile */
+		if (S->full[j]) {
+			set_err("write-protect", EIO);
+			return -EIO;
+		}
+		S->full[j] = true;
+		S->st.fz_fallbacks++;
+		ret = S->be->register_range(S->rng_start[j], S->rng_len[j]);
+		if (!ret)
+			ret = S->be->protect(S->rng_start[j], S->rng_len[j],
+					     true);
+		if (ret) {
+			set_err("write-protect", -ret);
+			return ret;
+		}
+	}
+	S->st.reprotect_ns = S->st.wp_ns = now_ns() - t0;
+
+	/* 4. .data copies, optional oracle */
+	t0 = now_ns();
+	for (u32 r = 0; r < S->nregions; r++)
+		if (S->regions[r].kind == RK_COPY)
+			memcpy(S->regions[r].copybuf,
+			       (void *)S->regions[r].start, S->regions[r].len);
+	S->st.copy_ns = now_ns() - t0;
+	if (S->verify && oracle_dump())
+		return -EIO;
+	S->st.freeze_ns = now_ns() - S->freeze_t0 - S->st.oracle_ns;
+	return 0;
+}
+
+/* START command: register, start the background pre-protect phase. */
+static int start_pre(void)
+{
+	u64 t0 = now_ns();
+	u64 bits = 0;
+	int ret;
+
+	ret = parse_regions();
+	if (ret) {
+		set_err("parse maps", -ret);
+		return ret;
+	}
+	S->st.maps_ns = now_ns() - t0;
+	S->nprer = S->nrng;
+	for (u32 i = 0; i < S->nrng; i++) {
+		S->prer_start[i] = S->rng_start[i];
+		S->prer_len[i] = S->rng_len[i];
+		S->prer_bit[i] = bits;
+		S->prer_suspect[i] = 0;
+		bits += S->rng_len[i] / PS;
+	}
+	if (S->dirty)
+		munmap(S->dirty, S->dirty_bytes);
+	S->dirty_nbits = bits;
+	S->dirty_bytes = ((bits + 63) / 64 * 8 + PS - 1) & ~(PS - 1);
+	if (!S->dirty_bytes)
+		S->dirty_bytes = PS;
+	S->dirty = shmalloc(S->dirty_bytes, true);
+	if (!S->dirty) {
+		set_err("dirty bitmap", ENOMEM);
+		return -ENOMEM;
+	}
+	t0 = now_ns();
+	for (u32 i = 0; i < S->nprer; i++) {
+		ret = S->be->register_range(S->prer_start[i], S->prer_len[i]);
+		if (ret) {
+			set_err("register", -ret);
+			return ret;
+		}
+	}
+	S->st.register_ns = now_ns() - t0;
+	S->pre_done = 0;
+	S->pre_t0 = now_ns();
+	S->phase = PH_PRE;
+	S->task = TASK_PRE;
+	__atomic_add_fetch(&S->go_seq, 1, __ATOMIC_RELEASE);
+	futex_wake(&S->go_seq);
 	return 0;
 }
 
@@ -709,6 +1145,28 @@ static int timer_cb_arm(RedisModuleCtx *ctx);
 static void timer_cb(RedisModuleCtx *ctx, void *data)
 {
 	timer_id = 0;
+	if (S->phase == PH_PRE) {
+		if (!__atomic_load_n(&S->pre_done, __ATOMIC_ACQUIRE)) {
+			RedisModule_CreateTimer(ctx, 1, timer_cb, NULL);
+			return;
+		}
+		if (do_freeze()) {
+			teardown_live();
+			if (S->img_fd >= 0)
+				close(S->img_fd);
+			S->img_fd = -1;
+			S->phase = PH_FAILED;
+			RedisModule_Log(ctx, "warning", "livesnap freeze: %s",
+					S->err);
+			return;
+		}
+		S->phase = PH_RUNNING;
+		S->task = TASK_SCAN;
+		__atomic_add_fetch(&S->go_seq, 1, __ATOMIC_RELEASE);
+		futex_wake(&S->go_seq);
+		timer_cb_arm(ctx);
+		return;
+	}
 	if (S->phase == PH_SCAN_DONE) {
 		teardown_live();
 		close(S->img_fd);
@@ -747,7 +1205,8 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 	u64 t_cmd = now_ns(), t0;
 	int ret;
 
-	if (S->phase == PH_RUNNING || S->phase == PH_SCAN_DONE)
+	if (S->phase == PH_RUNNING || S->phase == PH_SCAN_DONE ||
+	    S->phase == PH_PRE)
 		return RedisModule_ReplyWithError(ctx, "ERR snapshot in progress");
 	if (argc < 4)
 		return RedisModule_WrongArity(ctx);
@@ -768,6 +1227,8 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 	snprintf(S->path, sizeof(S->path), "%s",
 		 RedisModule_StringPtrLen(argv[3], NULL));
 	S->verify = S->nounpop = S->nopurge = false;
+	S->pre = false;
+	S->pre_rounds_max = 3;
 	S->fz_threads = 0;		/* 0: not given, see below */
 	if (S->be && S->be->option)
 		S->be->option(NULL);
@@ -782,6 +1243,16 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 			S->nounpop = true;
 		} else if (!strcasecmp(o, "NOPURGE")) {
 			S->nopurge = true;
+		} else if (!strcasecmp(o, "PRE")) {
+			S->pre = true;
+		} else if (!strcasecmp(o, "ROUNDS") && i + 1 < argc) {
+			long long n;
+
+			if (RedisModule_StringToLongLong(argv[++i], &n) ==
+			    REDISMODULE_ERR || n < 0 || n > 100)
+				return RedisModule_ReplyWithError(ctx,
+					"ERR ROUNDS must be 0..100");
+			S->pre_rounds_max = n;
 		} else if (!strcasecmp(o, "THREADS") && i + 1 < argc) {
 			long long n;
 
@@ -797,11 +1268,19 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 	if (S->mode == M_FORK && S->verify)
 		return RedisModule_ReplyWithError(ctx,
 			"ERR VERIFY needs a live mode");
+	if (S->pre && S->mode != M_LIVE)
+		return RedisModule_ReplyWithError(ctx,
+			"ERR PRE needs a live mode");
 	/*
-	 * Default thread count: the module's THREADS setting.
+	 * Default thread count: in PRE mode the freeze only re-protects a few
+	 * hundred recently written pages, and the background pre-protect
+	 * competes with Redis for its CPUs, so one thread is best (measured:
+	 * shorter freeze and tail latency; only the snapshot point comes
+	 * later).  Otherwise the whole heap is protected inside the freeze:
+	 * use the module's THREADS setting.
 	 */
 	if (!S->fz_threads)
-		S->fz_threads = S->default_threads;
+		S->fz_threads = S->pre ? 1 : S->default_threads;
 
 	memset(&S->st, 0, sizeof(S->st));
 	S->err[0] = 0;
@@ -819,6 +1298,15 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 			set_err("prepare", -ret);
 			goto fail;
 		}
+	}
+
+	if (S->pre) {
+		ret = start_pre();
+		if (ret)
+			goto fail;
+		RedisModule_CreateTimer(ctx, 1, timer_cb, NULL);
+		S->st.start_cmd_ns = now_ns() - t_cmd;
+		goto reply;
 	}
 
 	/* --- freeze: nothing below may write to snapshotted memory --- */
@@ -898,6 +1386,8 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 
 reply:
 	S->st.cmd_ns = now_ns() - t_cmd;
+	if (S->pre)
+		S->st.cmd_ns = 0;	/* START did not freeze; see start_cmd_us */
 	RedisModule_ReplyWithArray(ctx, 6);
 	RedisModule_ReplyWithSimpleString(ctx, "freeze_us");
 	RedisModule_ReplyWithLongLong(ctx, S->st.freeze_ns / 1000);
@@ -961,8 +1451,26 @@ static int status_cmd(RedisModuleCtx *ctx)
 		{ "resolve_errors", s->resolve_errors },
 		{ "bytes_written", s->bytes_written },
 		{ "max_backlog", s->max_backlog },
+		{ "pre", S->pre },
+		{ "start_cmd_us", s->start_cmd_ns / 1000 },
+		{ "pre_us", s->pre_ns / 1000 },
+		{ "pre_wp_us", s->pre_wp_ns / 1000 },
+		{ "pre_rounds", s->pre_rounds },
+		{ "pre_dirty_pages", s->pre_dirty_pages },
+		{ "pre_rec_dirty", s->pre_rec_dirty },
+		{ "pre_unmap", s->pre_unmap },
+		{ "pre_errors", s->pre_errors },
 		{ "wp_eagain", s->wp_eagain },
 		{ "resolve_eagain", s->resolve_eagain },
+		{ "late_dirty", s->late_dirty },
+		{ "wait_us", s->wait_ns / 1000 },
+		{ "flip_us", s->flip_ns / 1000 },
+		{ "reprotect_us", s->reprotect_ns / 1000 },
+		{ "fz_dirty_pages", s->fz_dirty_pages },
+		{ "fz_pieces", s->fz_pieces },
+		{ "fz_full_ranges", s->fz_full_ranges },
+		{ "fz_full_pages", s->fz_full_pages },
+		{ "fz_fallbacks", s->fz_fallbacks },
 	};
 	int n = sizeof(kv) / sizeof(kv[0]);
 

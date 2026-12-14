@@ -41,6 +41,33 @@ static __always_inline void bump(__u32 idx)
 		(*c)++;
 }
 
+/*
+ * Set by user space (mmapped .bss).  1 during the pre-protect phase: record
+ * only which pages were written or discarded, so they can be protected again
+ * at the freeze; 0 once the snapshot point has passed: capture pre-images.
+ */
+volatile __u32 record_only;
+
+/* Returns true if the event was handled as a pre-protect dirty record. */
+static __always_inline bool record_dirty(__u64 addr, __u32 src)
+{
+	struct snap_rec *r;
+
+	if (!record_only)
+		return false;
+	bump(CTR_DIRTY);
+	r = bpf_ringbuf_reserve(&ring, sizeof(*r), 0);
+	if (!r) {
+		bump(CTR_DROP);
+		return true;
+	}
+	r->addr = addr & ~(SNAP_PAGE_SIZE - 1ULL);
+	r->kind = REC_DIRTY;
+	r->src = src;
+	bpf_ringbuf_submit(r, BPF_RB_NO_WAKEUP);
+	return true;
+}
+
 static __always_inline void push(__u64 addr, __u32 src, unsigned char *page,
 				 __u32 lost)
 {
@@ -75,6 +102,8 @@ static __always_inline void push(__u64 addr, __u32 src, unsigned char *page,
 SEC("struct_ops/handle_wp_fault")
 int BPF_PROG(snap_wp, struct bpf_fault_ops_ctx *fctx, unsigned char *page)
 {
+	if (record_dirty(fctx->address, SRC_WP))
+		return 0;
 	bump(CTR_WP);
 	/* A present PTE without a normal page is the shared zero page. */
 	push(fctx->address, SRC_WP, page, 0);
@@ -86,6 +115,8 @@ void BPF_PROG(snap_remove, struct bpf_fault_ops_ctx *fctx, unsigned char *page)
 {
 	__u32 src = fctx->fault_type == KFAULT_UNMAP ? SRC_UNMAP : SRC_REMOVE;
 
+	if (record_dirty(fctx->address, src))
+		return;
 	bump(src == SRC_UNMAP ? CTR_UNMAP : CTR_REMOVE);
 	/* NULL page here means not resident: the pre-image is lost. */
 	push(fctx->address, src, page, page == NULL);
@@ -102,6 +133,8 @@ SEC("struct_ops/handle_wp_fault")
 int BPF_PROG(snap_wp_noremove, struct bpf_fault_ops_ctx *fctx,
 	     unsigned char *page)
 {
+	if (record_dirty(fctx->address, SRC_WP))
+		return 0;
 	bump(CTR_WP);
 	push(fctx->address, SRC_WP, page, 0);
 	return 0;

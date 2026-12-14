@@ -23,7 +23,7 @@ exists to compare snapshot mechanisms, not to replace RDB.
   thread and freeze, independent of how pages are protected.
 - `backend_uffd.c`: the userfaultfd backend. A backend fills in
   `struct snap_backend` (`livesnap.h`): prepare, register, protect,
-  drain captured pages, tear down.
+  drain captured pages, tear down, and the pre-protect hooks.
 - `backend_bpf.c`, `snap.bpf.c`: the bpf_fault backend and its BPF
   program.
 - `snapcmp.c`: compares two images page by page.
@@ -52,34 +52,52 @@ the bpf-fault kernel.
 redis-server --loadmodule ./livesnap.so [BUF <MiB>] [THREADS <n>]
 
 LIVESNAP START <bpf|uffd|fork|sync> <image-path>
-               [THREADS n] [VERIFY <oracle-path>]
-               [NOREMOVE] [NOUNPOP] [NOPURGE]
+               [PRE [ROUNDS n]] [THREADS n]
+               [VERIFY <oracle-path>] [NOREMOVE] [NOUNPOP] [NOPURGE]
 LIVESNAP STATUS
 ```
 
 - `BUF`: staging memory for saved pages, reserved at load (default 1024 MiB).
-- `THREADS`: threads that write-protect the heap inside the freeze
-  (default 1).
+- `THREADS` (load argument): threads that write-protect the heap inside the
+  freeze when `PRE` is not given (default 1).
+- `PRE`: write-protect the heap *before* the freeze, while Redis keeps
+  serving. During this phase the fault handler only records which pages are
+  written, and up to `ROUNDS` (default 3) rounds re-protect them. The
+  command returns at once; the freeze runs later in a module timer: it
+  switches the handler to capture mode, re-protects the pages written since
+  the last round, and protects mappings created since START. The pause is
+  then about 2.5 ms for a 32 GiB heap instead of about 100 ms.
+  Pre-protection uses one thread unless `THREADS n` is given: more threads
+  compete with Redis for its CPUs.
 - `VERIFY`: also write a stop-the-world image at the same freeze point;
   `snapcmp IMAGE ORACLE [-v]` compares the two page by page.
 - `NOREMOVE`, `NOUNPOP`: disable `handle_remove` / protection of unpopulated
   pages (negative controls for the tests). `NOPURGE`: also turn jemalloc's
   decay off for a bpf snapshot; a uffd snapshot always turns it off for its
   duration, since uffd cannot save purged pages.
-- `STATUS` returns the phase (`idle`, `running`, `scan_done`, `done`,
-  `failed`) and timing and counter fields.
+- `STATUS` returns the phase (`idle`, `pre`, `running`, `scan_done`,
+  `done`, `failed`) and timing and counter fields.
 
 ## How a snapshot runs
 
 1. **Start** (in the command): attach the BPF link (or create the
    userfaultfd), parse `/proc/self/maps`, register the heap ranges.
-2. **Freeze** (main thread, between commands): protect the whole heap on
+2. **Pre-protect** (`PRE`, background thread): protect everything; the
+   handler records written pages; re-protect them in rounds.
+3. **Freeze** (main thread, between commands): switch to capture mode and
+   re-protect recent dirty pages (`PRE`), or protect the whole heap on
    `THREADS` threads.
-3. **Scan** (background thread, 2 MiB chunks): drain saved pages to the
+4. **Scan** (background thread, 2 MiB chunks): drain saved pages to the
    image, write resident pages not yet saved, un-protect the chunk. A page
    saved before the scanner reaches it is skipped; one saved later
    overwrites the scanner's copy.
-4. **Finish**: `fdatasync`, write the header, release the link on the
+5. **Finish**: `fdatasync`, write the header, release the link on the
    scanner thread.
+
+Switching from record to capture mode must not let a record-mode fault
+un-protect a page the freeze just re-protected. With uffd the handler
+records and resolves under a lock the freeze also takes. With bpf_fault the
+kernel un-protects after the program returns, so this relies on the
+kernel's `wp_seq` check: a fault that raced with a protect retries.
 
 Benchmarks and tests: `tests/bpf-fault-bench/`.

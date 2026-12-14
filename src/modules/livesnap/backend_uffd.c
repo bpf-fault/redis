@@ -10,12 +10,18 @@
  * munmap) are lost: EVENT_REMOVE arrives after the fact.  So the backend
  * does not save discarded pages and the core turns purging off for the
  * snapshot.
+ *
+ * PRE: in record mode the handler only marks faulting (and removed) pages
+ * dirty and un-protects them.  It records and resolves under hlock, which
+ * capture() takes to switch modes, so no record-mode resolve can follow a
+ * re-protect at the freeze.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/userfaultfd.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -32,6 +38,8 @@ struct uffd_state {
 	struct snap_rec_data *stage;
 	u64 slots;
 	volatile u64 head, tail;
+	volatile int record;		/* PRE: handler in record mode */
+	pthread_mutex_t hlock;		/* PRE: record+resolve vs. capture() */
 };
 
 static struct uffd_state *U;		/* MAP_SHARED, set once at load */
@@ -50,8 +58,9 @@ static int uffd_wp(u64 start, u64 len, bool enable)
  * UFFDIO_WRITEPROTECT fails with EAGAIN, before changing anything, while
  * a non-cooperative event (here: the REMOVE event of an MADV_DONTNEED in
  * a registered range) waits for the handler to read it.  The caller is
- * expected to retry.  The handler thread reads events independently of
- * the protecting threads, so the window ends.
+ * expected to retry.  The handler reads events without blocking on us
+ * (the freeze and pre_work do not hold hlock while protecting), so the
+ * window ends.
  */
 #define WP_EAGAIN_MAX	100000
 
@@ -104,6 +113,24 @@ static void stage_page(u64 addr)
 	__atomic_store_n(&U->head, head + 1, __ATOMIC_RELEASE);
 }
 
+/* PRE record mode: note the page and let the write through. */
+static void record_msg(const struct uffd_msg *m)
+{
+	if (m->event == UFFD_EVENT_PAGEFAULT) {
+		u64 a = m->arg.pagefault.address & ~(PS - 1);
+
+		mark_dirty(a);
+		S->st.pre_rec_dirty++;
+		uffd_resolve(a);
+	} else if (m->event == UFFD_EVENT_REMOVE) {
+		for (u64 a = m->arg.remove.start; a < m->arg.remove.end; a += PS)
+			mark_dirty(a);
+	} else if (m->event == UFFD_EVENT_UNMAP) {
+		S->st.pre_unmap++;
+		mark_suspect(m->arg.remove.start);
+	}
+}
+
 static void handle_msgs(void)
 {
 	struct uffd_msg msgs[64];
@@ -117,9 +144,14 @@ static void handle_msgs(void)
 		n = read(U->fd, msgs, sizeof(msgs));
 		if (n <= 0)
 			continue;
+		pthread_mutex_lock(&U->hlock);
 		for (int i = 0; i < n / (ssize_t)sizeof(msgs[0]); i++) {
 			struct uffd_msg *m = &msgs[i];
 
+			if (U->record) {
+				record_msg(m);
+				continue;
+			}
 			if (m->event == UFFD_EVENT_PAGEFAULT) {
 				u64 addr = m->arg.pagefault.address & ~(PS - 1);
 
@@ -136,6 +168,7 @@ static void handle_msgs(void)
 				S->st.uffd_unmap_ev++;
 			}
 		}
+		pthread_mutex_unlock(&U->hlock);
 	}
 }
 
@@ -159,6 +192,7 @@ static int uffd_init(RedisModuleCtx *ctx)
 	if (!U)
 		return -ENOMEM;
 	U->fd = -1;
+	pthread_mutex_init(&U->hlock, NULL);
 	U->slots = S->buf_bytes / sizeof(struct snap_rec_data);
 	U->stage = shmalloc(U->slots * sizeof(struct snap_rec_data), true);
 	if (!U->stage)
@@ -197,6 +231,7 @@ static int uffd_prepare(void)
 	}
 	U->fd = fd;
 	U->head = U->tail = 0;
+	U->record = S->pre;
 	U->run = 1;
 	futex_wake(&U->run);
 	return 0;
@@ -229,8 +264,36 @@ static void uffd_drain(void)
 
 static void uffd_teardown(void)
 {
+	U->record = 0;
 	/* The handler thread closes the uffd within one poll period. */
 	U->run = 0;
+}
+
+static int uffd_capture(void)
+{
+	pthread_mutex_lock(&U->hlock);
+	U->record = 0;
+	pthread_mutex_unlock(&U->hlock);
+	return 0;
+}
+
+/*
+ * Only record mode touches the dirty bitmap, and a record-mode resolve must
+ * not slip between collecting a page and re-protecting it: lock out the
+ * handler while it records.  Not after capture(): the handler may then hold
+ * hlock while it waits for room in the ring, which only the scanner frees.
+ * capture() does not run concurrently with a pre-protect round.
+ */
+static void uffd_dirty_begin(void)
+{
+	if (U->record)
+		pthread_mutex_lock(&U->hlock);
+}
+
+static void uffd_dirty_end(void)
+{
+	if (U->record)
+		pthread_mutex_unlock(&U->hlock);
 }
 
 const struct snap_backend uffd_backend = {
@@ -242,4 +305,7 @@ const struct snap_backend uffd_backend = {
 	.protect = uffd_protect,
 	.drain = uffd_drain,
 	.teardown = uffd_teardown,
+	.capture = uffd_capture,
+	.dirty_begin = uffd_dirty_begin,
+	.dirty_end = uffd_dirty_end,
 };

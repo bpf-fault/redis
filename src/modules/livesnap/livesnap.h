@@ -23,12 +23,16 @@
 #define FZ_MAX_THREADS 32
 #define FZ_PIECE (32UL << 20)
 #define FZ_MAX_PIECES (1U << 17)	/* 4 TiB of WP ranges */
+#define FZ_MAX_ERR 4096
+#define PRE_STOP_PAGES 256	/* stop pre rounds below this many dirty pages */
+#define DIRTY_GAP 8		/* merge dirty runs separated by <= 8 pages */
 
 typedef uint64_t u64;
 typedef uint32_t u32;
 
 enum { M_SYNC, M_FORK, M_LIVE };
-enum { PH_IDLE, PH_RUNNING, PH_SCAN_DONE, PH_DONE, PH_FAILED };
+enum { PH_IDLE, PH_RUNNING, PH_SCAN_DONE, PH_DONE, PH_FAILED, PH_PRE };
+enum { TASK_SCAN, TASK_PRE };
 
 struct region {
 	u64 start, len, file_off, bit_base;
@@ -58,6 +62,13 @@ struct stats {
 	/* bpf backend */
 	u64 rec_remove, rec_unmap, rec_zero, rec_lost;
 	u64 drops;		/* ring buffer full: pre-image lost */
+	/* PRE */
+	u64 start_cmd_ns;	/* START command in PRE mode (main thread) */
+	u64 pre_ns, pre_wp_ns, pre_rounds, pre_dirty_pages, pre_rec_dirty;
+	u64 pre_unmap, pre_errors, late_dirty;
+	u64 wait_ns;		/* pre done .. freeze start (timer latency) */
+	u64 flip_ns, reprotect_ns, fz_dirty_pages, fz_pieces, fz_full_ranges,
+	    fz_full_pages, fz_fallbacks;
 };
 
 /*
@@ -85,6 +96,17 @@ struct snap_backend {
 	/* scanner thread, scan done: release what is slow to (may be NULL) */
 	void (*release)(void);
 	void (*teardown)(void);
+	/*
+	 * PRE: the handler starts in record mode (prepare() sees S->pre)
+	 * and reports written or discarded pages with mark_dirty() and
+	 * mark_suspect().  capture() switches it to capturing pre-images
+	 * at the freeze; no record-mode fault may un-protect a page after
+	 * that.  dirty_begin()/dirty_end() bracket reading the dirty bitmap:
+	 * every record so far is in it, and none is lost meanwhile.
+	 */
+	int (*capture)(void);
+	void (*dirty_begin)(void);
+	void (*dirty_end)(void);	/* may be NULL */
 };
 
 extern const struct snap_backend uffd_backend;
@@ -135,6 +157,25 @@ struct state {
 	u32 npieces;
 	u64 piece_start[FZ_MAX_PIECES], piece_len[FZ_MAX_PIECES];
 
+	/* PRE */
+	bool pre;
+	int pre_rounds_max;
+	volatile int task;		/* TASK_SCAN | TASK_PRE */
+	volatile int pre_done;
+	bool fz_tolerant;
+	volatile u32 fz_nerr;
+	u32 fz_err_idx[FZ_MAX_ERR];
+	u64 pre_t0, pre_end;
+	u32 nprer;			/* ranges registered at START */
+	u64 prer_start[SNAP_MAX_REGIONS], prer_len[SNAP_MAX_REGIONS],
+	    prer_bit[SNAP_MAX_REGIONS];
+	volatile unsigned char prer_suspect[SNAP_MAX_REGIONS];
+	u64 *dirty;			/* one bit per page of prer ranges */
+	u64 dirty_bytes, dirty_nbits;
+	bool full[SNAP_MAX_REGIONS];	/* freeze: fallback, range fully WP'd */
+	u32 nfseg;			/* freeze: segments to protect fully */
+	u64 fseg_start[2 * SNAP_MAX_REGIONS], fseg_len[2 * SNAP_MAX_REGIONS];
+
 	struct stats st;
 };
 
@@ -156,5 +197,7 @@ int futex_wake(volatile int *addr);
 int spawn(void *(*fn)(void *), void *arg);
 /* store a captured pre-image (or what is known about it) in the image */
 void apply_rec(const struct snap_rec *h, const void *data);
+void mark_dirty(u64 addr);
+void mark_suspect(u64 addr);
 
 #endif

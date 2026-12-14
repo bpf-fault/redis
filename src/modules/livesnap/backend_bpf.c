@@ -15,6 +15,14 @@
  *
  * START option NOREMOVE attaches a program without handle_remove (a
  * negative control).
+ *
+ * PRE: in record mode (the program's record_only flag) the program only
+ * reports written or discarded pages, and the kernel un-protects them after
+ * it returns.  capture() clears the flag and then write-protects the dummy
+ * page: any write-protect bumps the kernel's wp_seq, so a record-mode fault
+ * still between its program run and its un-protect retries (and runs the
+ * program again, in capture mode) instead of un-protecting a page the
+ * freeze re-protects.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -49,6 +57,18 @@ static struct bpf_state *B;		/* MAP_SHARED, set once at load */
 static int rb_cb(void *ctx, void *data, size_t sz)
 {
 	const struct snap_rec *h = data;
+
+	if (h->kind == REC_DIRTY) {
+		if (S->phase != PH_PRE)
+			S->st.late_dirty++;	/* in flight at the flip */
+		S->st.pre_rec_dirty++;
+		if (h->src == SRC_UNMAP) {
+			S->st.pre_unmap++;
+			mark_suspect(h->addr);
+		}
+		mark_dirty(h->addr);
+		return 0;
+	}
 
 	apply_rec(h, sz >= sizeof(struct snap_rec_data) ?
 		  ((struct snap_rec_data *)data)->data : NULL);
@@ -154,8 +174,11 @@ static int bpf_prepare(void)
 
 	if (!S->nounpop)
 		flags |= BPF_FAULT_FLAG_WP_UNPOPULATED;
+	B->skel->bss->record_only = 0;
 	ring_buffer__consume(B->rb);	/* stale records */
 	reset_ctrs();
+	__atomic_store_n(&B->skel->bss->record_only, S->pre ? 1 : 0,
+			 __ATOMIC_SEQ_CST);
 	B->dummy = mmap(NULL, PS, PROT_READ | PROT_WRITE,
 			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (B->dummy == MAP_FAILED) {
@@ -222,6 +245,7 @@ static void bpf_teardown(void)
 	u64 vals[512] = { 0 };
 	u32 k = CTR_DROP;
 
+	B->skel->bss->record_only = 0;
 	bpf_release();		/* resolves leftovers */
 	if (B->dummy)
 		munmap(B->dummy, PS);
@@ -232,6 +256,19 @@ static void bpf_teardown(void)
 	    !bpf_map_lookup_elem(bpf_map__fd(B->skel->maps.ctrs), &k, vals))
 		for (int i = 0; i < ncpu; i++)
 			S->st.drops += vals[i];
+}
+
+static int bpf_capture(void)
+{
+	__atomic_store_n(&B->skel->bss->record_only, 0, __ATOMIC_SEQ_CST);
+	/* bumps wp_seq: see the comment at the top */
+	return bpf_protect((u64)B->dummy, PS, true);
+}
+
+/* Records arrive through the ring buffer: apply them now. */
+static void bpf_dirty_begin(void)
+{
+	bpf_drain();
 }
 
 const struct snap_backend bpf_backend = {
@@ -245,4 +282,6 @@ const struct snap_backend bpf_backend = {
 	.drain = bpf_drain,
 	.release = bpf_release,
 	.teardown = bpf_teardown,
+	.capture = bpf_capture,
+	.dirty_begin = bpf_dirty_begin,
 };
