@@ -2,8 +2,8 @@
 /*
  * livesnap: forkless live memory snapshots of a running Redis, as a module.
  *
- *   LIVESNAP START <sync|fork|uffd> <path> [VERIFY <oracle-path>]
- *                  [NOUNPOP] [THREADS n]
+ *   LIVESNAP START <sync|fork|uffd|bpf> <path> [VERIFY <oracle-path>]
+ *                  [NOREMOVE] [NOUNPOP] [NOPURGE] [THREADS n]
  *   LIVESNAP STATUS
  *
  * THREADS n: threads that write-protect the heap at the freeze (default:
@@ -18,8 +18,11 @@
  *   fork  fork a child (RedisModule_Fork) that writes the image (COW).
  *   uffd  userfaultfd WP: a handler thread copies the pre-image of each
  *         first-written page into a staging ring and unblocks the writer.
+ *   bpf   bpf_fault WP: the in-kernel handler copies pre-images (and, via
+ *         handle_remove, pages jemalloc purges) into a BPF ring buffer;
+ *         the writer never blocks.
  *
- * For uffd a scanner thread streams all pages to the image while
+ * For uffd and bpf a scanner thread streams all pages to the image while
  * Redis keeps running: it drains the pre-image ring, writes resident pages
  * that have not been captured, and resolves write protection chunk by
  * chunk.  A page captured by the fault handler before the scanner reaches
@@ -57,8 +60,17 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <linux/bpf.h>
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+
 #include "redismodule.h"
 #include "snap_rec.h"
+#include "snap.skel.h"
+
+#ifndef BPF_FAULT_FLAG_WP_UNPOPULATED
+#define BPF_FAULT_FLAG_WP_UNPOPULATED (1U << 2)
+#endif
 
 #define PS 4096UL
 #define CHUNK_PAGES 512UL		/* scanner granularity: 2 MiB */
@@ -72,8 +84,8 @@
 typedef uint64_t u64;
 typedef uint32_t u32;
 
-enum { M_SYNC, M_FORK, M_UFFD };
-static const char *mode_names[] = { "sync", "fork", "uffd" };
+enum { M_SYNC, M_FORK, M_UFFD, M_BPF };
+static const char *mode_names[] = { "sync", "fork", "uffd", "bpf" };
 
 enum { PH_IDLE, PH_RUNNING, PH_SCAN_DONE, PH_DONE, PH_FAILED };
 static const char *phase_names[] = { "idle", "running", "scan_done", "done",
@@ -91,12 +103,15 @@ struct stats {
 	u64 cmd_ns;		/* whole START command (main thread busy) */
 	u64 freeze_ns;		/* parse..WP enable, excluding the oracle */
 	u64 maps_ns, copy_ns, oracle_ns, register_ns, wp_ns, fork_ns;
+	u64 release_ns;		/* bpf link destroy (scanner thread) */
 	/* background */
 	u64 total_ns;		/* freeze start .. image durable */
 	u64 scan_ns, sync_ns;
 	u64 wp_pages, copy_bytes, image_len;
 	u64 scanned_pages, skipped_captured, nonresident_pages;
-	u64 rec_wp, rec_dup, rec_unknown;
+	u64 rec_wp, rec_remove, rec_unmap, rec_zero, rec_lost, rec_dup,
+	    rec_unknown;
+	u64 drops;		/* ring buffer full: pre-image lost */
 	u64 uffd_faults, uffd_remove_ev, uffd_unmap_ev, stage_full_spins;
 	u64 resolve_errors, bytes_written, max_backlog;
 	u32 nregions, nwp, ncopy;
@@ -111,7 +126,7 @@ struct state {
 	volatile int stop;
 
 	int mode;
-	bool verify, nounpop;
+	bool verify, noremove, nounpop, nopurge;
 	char path[PATH_MAX], oracle[PATH_MAX], exe[PATH_MAX], err[256];
 	int img_fd;
 	u64 freeze_t0;
@@ -129,6 +144,13 @@ struct state {
 	u64 bitmap_bytes;
 	char *copyarena;
 	u64 copyarena_sz;
+
+	/* bpf */
+	struct snap_bpf *skel;
+	struct ring_buffer *rb;
+	struct bpf_link *link;
+	int link_fd;
+	void *dummy;
 
 	/* uffd */
 	int uffd;
@@ -158,6 +180,7 @@ struct state {
 
 static struct state *S;			/* set once at load, never written */
 static char *mapsbuf;			/* MAP_SHARED */
+static char *zero_page;			/* MAP_SHARED, read-only use */
 static RedisModuleTimerID timer_id;
 static int (*je_mallctl_p)(const char *, void *, size_t *, void *, size_t);
 
@@ -355,7 +378,8 @@ static int read_maps(size_t *lenp)
  * Build the region table.  Only private writable mappings: anonymous ones
  * (incl. [heap] and [anon:...]) are write-protected and streamed, the
  * executable's file-backed .data is copied at freeze.  Our own state,
- * buffers and thread stacks are MAP_SHARED (rw-s) and thus excluded.
+ * buffers and thread stacks are MAP_SHARED (rw-s) and thus excluded; the
+ * bpf link's dummy page is excluded by address.
  */
 static int parse_regions(void)
 {
@@ -394,6 +418,9 @@ static int parse_regions(void)
 		else if (!strcmp(path, S->exe))
 			kind = RK_COPY;
 		else
+			goto next;
+		if (S->dummy && a <= (unsigned long)S->dummy &&
+		    (unsigned long)S->dummy < b)
 			goto next;
 		if (S->nregions == SNAP_MAX_REGIONS)
 			return -E2BIG;
@@ -497,7 +524,11 @@ static void apply_rec(const struct snap_rec *h, const void *data)
 	struct region *rg = find_wp(h->addr);
 	u64 idx, off;
 
-	S->st.rec_wp++;
+	switch (h->src) {
+	case SRC_WP: S->st.rec_wp++; break;
+	case SRC_REMOVE: S->st.rec_remove++; break;
+	case SRC_UNMAP: S->st.rec_unmap++; break;
+	}
 	if (!rg) {
 		S->st.rec_unknown++;
 		return;
@@ -510,27 +541,67 @@ static void apply_rec(const struct snap_rec *h, const void *data)
 	}
 	bit_set(idx);
 	off = rg->file_off + (h->addr - rg->start);
-	pwrite_all(S->img_fd, data, PS, off);
-	S->st.bytes_written += PS;
+	if (h->kind == REC_DATA) {
+		pwrite_all(S->img_fd, data, PS, off);
+		S->st.bytes_written += PS;
+	} else if (h->kind == REC_ZERO) {
+		S->st.rec_zero++;
+		pwrite_all(S->img_fd, zero_page, PS, off);
+	} else {
+		S->st.rec_lost++;
+	}
+}
+
+static int rb_cb(void *ctx, void *data, size_t sz)
+{
+	const struct snap_rec *h = data;
+
+	apply_rec(h, sz >= sizeof(struct snap_rec_data) ?
+		  ((struct snap_rec_data *)data)->data : NULL);
+	return 0;
 }
 
 static void drain(void)
 {
-	u64 head = __atomic_load_n(&S->stage_head, __ATOMIC_ACQUIRE);
-	u64 tail = S->stage_tail;
+	if (S->mode == M_BPF) {
+		u64 backlog = ring__avail_data_size(ring_buffer__ring(S->rb, 0));
 
-	if ((head - tail) * sizeof(struct snap_rec_data) > S->st.max_backlog)
-		S->st.max_backlog = (head - tail) * sizeof(struct snap_rec_data);
-	for (; tail < head; tail++) {
-		struct snap_rec_data *r = &S->stage[tail % S->stage_slots];
+		if (backlog > S->st.max_backlog)
+			S->st.max_backlog = backlog;
+		ring_buffer__consume(S->rb);
+	} else {
+		u64 head = __atomic_load_n(&S->stage_head, __ATOMIC_ACQUIRE);
+		u64 tail = S->stage_tail;
 
-		apply_rec(&r->hdr, r->data);
+		if ((head - tail) * sizeof(struct snap_rec_data) >
+		    S->st.max_backlog)
+			S->st.max_backlog =
+				(head - tail) * sizeof(struct snap_rec_data);
+		for (; tail < head; tail++) {
+			struct snap_rec_data *r =
+				&S->stage[tail % S->stage_slots];
+
+			apply_rec(&r->hdr, r->data);
+		}
+		__atomic_store_n(&S->stage_tail, tail, __ATOMIC_RELEASE);
 	}
-	__atomic_store_n(&S->stage_tail, tail, __ATOMIC_RELEASE);
 }
 
 /* ------------------------------------------------------------------ */
 /* Write protection                                                    */
+
+static int bpf_wp(u64 start, u64 len, bool enable)
+{
+	union bpf_attr attr;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.link_fault_cmd.link_fd = S->link_fd;
+	attr.link_fault_cmd.flags = enable ? BPF_FAULT_WP_ENABLE : 0;
+	attr.link_fault_cmd.start = start;
+	attr.link_fault_cmd.len = len;
+	return syscall(__NR_bpf, BPF_LINK_FAULT_OPS_CMD, &attr, sizeof(attr)) ?
+	       -errno : 0;
+}
 
 static int uffd_wp(u64 start, u64 len, bool enable)
 {
@@ -574,6 +645,8 @@ static int wp_range(u64 start, u64 len, bool enable)
 {
 	int ret, tries = 0;
 
+	if (S->mode == M_BPF)
+		return bpf_wp(start, len, enable);
 	while ((ret = uffd_wp(start, len, enable)) == -EAGAIN &&
 	       ++tries < WP_EAGAIN_MAX) {
 		__atomic_add_fetch(&S->st.wp_eagain, 1, __ATOMIC_RELAXED);
@@ -616,7 +689,7 @@ static void scan(void)
 
 	t0 = now_ns();
 	fdatasync(S->img_fd);
-	write_header(S->img_fd, true);
+	write_header(S->img_fd, S->st.rec_lost == 0 && S->st.drops == 0);
 	fdatasync(S->img_fd);
 	S->st.sync_ns = now_ns() - t0;
 	S->st.total_ns = now_ns() - S->freeze_t0;
@@ -633,6 +706,21 @@ static void *scanner_main(void *arg)
 			return NULL;
 		seen = S->go_seq;
 		scan();
+		/*
+		 * Release the link here rather than in the main-thread
+		 * teardown: it resets write protection over every registered
+		 * range under mmap_write_lock (~25 ms/GiB), which must not
+		 * stall the event loop.  The uffd handler thread does the
+		 * same for uffd by closing the fd.
+		 */
+		if (S->mode == M_BPF && S->link) {
+			u64 t0 = now_ns();
+
+			bpf_link__destroy(S->link);
+			S->link = NULL;
+			S->link_fd = -1;
+			S->st.release_ns = now_ns() - t0;
+		}
 		__atomic_store_n(&S->phase, PH_SCAN_DONE, __ATOMIC_RELEASE);
 	}
 }
@@ -784,43 +872,102 @@ static void purge_set(bool disable)
 
 static void teardown_live(void)
 {
-	/* The handler thread closes the uffd within one poll period. */
-	S->uffd_run = 0;
+	if (S->mode == M_BPF) {
+		if (S->link)
+			bpf_link__destroy(S->link);	/* resolves leftovers */
+		S->link = NULL;
+		S->link_fd = -1;
+		if (S->dummy)
+			munmap(S->dummy, PS);
+		S->dummy = NULL;
+		{
+			/* account drops */
+			int ncpu = libbpf_num_possible_cpus();
+			u64 vals[512] = { 0 };
+			u32 k = CTR_DROP;
+
+			if (ncpu > 0 && ncpu <= 512 &&
+			    !bpf_map_lookup_elem(bpf_map__fd(S->skel->maps.ctrs),
+						 &k, vals))
+				for (int i = 0; i < ncpu; i++)
+					S->st.drops += vals[i];
+		}
+	} else if (S->mode == M_UFFD) {
+		/* The handler thread closes the uffd within one poll period. */
+		S->uffd_run = 0;
+	}
 	purge_set(false);
+}
+
+static int reset_bpf_ctrs(void)
+{
+	int ncpu = libbpf_num_possible_cpus();
+	u64 zeros[512] = { 0 };
+
+	if (ncpu <= 0 || ncpu > 512)
+		return -EINVAL;
+	for (u32 k = 0; k < CTR_MAX; k++)
+		bpf_map_update_elem(bpf_map__fd(S->skel->maps.ctrs), &k, zeros,
+				    0);
+	return 0;
 }
 
 /* Everything that may allocate happens here, before the freeze. */
 static int prepare_live(void)
 {
-	struct uffdio_api api = {
-		.api = UFFD_API,
-		.features = UFFD_FEATURE_PAGEFAULT_FLAG_WP |
-			    UFFD_FEATURE_EVENT_REMOVE |
-			    UFFD_FEATURE_EVENT_UNMAP,
-	};
-	int fd;
+	if (S->mode == M_BPF) {
+		unsigned flags = BPF_FAULT_FLAG_WP;
 
-	if (!S->nounpop)
-		api.features |= UFFD_FEATURE_WP_UNPOPULATED;
-	/* wait for the previous snapshot's handler to wind down */
-	for (int i = 0; __atomic_load_n(&S->uffd, __ATOMIC_ACQUIRE) >= 0; i++) {
-		if (i > 1000)
-			return -EBUSY;
-		usleep(1000);
-	}
-	fd = syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK);
-	if (fd < 0)
-		return -errno;
-	if (ioctl(fd, UFFDIO_API, &api)) {
-		int e = -errno;
+		if (!S->nounpop)
+			flags |= BPF_FAULT_FLAG_WP_UNPOPULATED;
+		ring_buffer__consume(S->rb);	/* stale records */
+		reset_bpf_ctrs();
+		S->dummy = mmap(NULL, PS, PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (S->dummy == MAP_FAILED) {
+			S->dummy = NULL;
+			return -errno;
+		}
+		S->link = bpf_map__attach_fault_ops(
+			S->noremove ? S->skel->maps.snap_ops_noremove :
+				      S->skel->maps.snap_ops,
+			S->dummy, PS, flags);
+		if (!S->link)
+			return -errno;
+		S->link_fd = bpf_link__fd(S->link);
+	} else {
+		struct uffdio_api api = {
+			.api = UFFD_API,
+			.features = UFFD_FEATURE_PAGEFAULT_FLAG_WP |
+				    UFFD_FEATURE_EVENT_REMOVE |
+				    UFFD_FEATURE_EVENT_UNMAP,
+		};
 
-		close(fd);
-		return e;
+		int fd;
+
+		if (!S->nounpop)
+			api.features |= UFFD_FEATURE_WP_UNPOPULATED;
+		/* wait for the previous snapshot's handler to wind down */
+		for (int i = 0; __atomic_load_n(&S->uffd, __ATOMIC_ACQUIRE) >= 0;
+		     i++) {
+			if (i > 1000)
+				return -EBUSY;
+			usleep(1000);
+		}
+		fd = syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK);
+		if (fd < 0)
+			return -errno;
+		if (ioctl(fd, UFFDIO_API, &api)) {
+			int e = -errno;
+
+			close(fd);
+			return e;
+		}
+		S->uffd = fd;
+		S->stage_head = S->stage_tail = 0;
+		S->uffd_run = 1;
+		futex_wake(&S->uffd_run);
 	}
-	S->uffd = fd;
-	S->stage_head = S->stage_tail = 0;
-	S->uffd_run = 1;
-	futex_wake(&S->uffd_run);
 	return 0;
 }
 
@@ -886,13 +1033,21 @@ static int protect_all(void)
 	u64 t0 = now_ns();
 
 	for (u32 i = 0; i < S->nrng; i++) {
-		struct uffdio_register reg = {
-			.range = { .start = S->rng_start[i],
-				   .len = S->rng_len[i] },
-			.mode = UFFDIO_REGISTER_MODE_WP,
-		};
-		int ret = ioctl(S->uffd, UFFDIO_REGISTER, &reg) ? -errno : 0;
+		int ret;
 
+		if (S->mode == M_BPF) {
+			ret = bpf_link__fault_register(S->link_fd,
+						       S->rng_start[i],
+						       S->rng_len[i]);
+		} else {
+			struct uffdio_register reg = {
+				.range = { .start = S->rng_start[i],
+					   .len = S->rng_len[i] },
+				.mode = UFFDIO_REGISTER_MODE_WP,
+			};
+
+			ret = ioctl(S->uffd, UFFDIO_REGISTER, &reg) ? -errno : 0;
+		}
 		if (ret) {
 			set_err("register", -ret);
 			return ret;
@@ -960,14 +1115,22 @@ static void timer_cb(RedisModuleCtx *ctx, void *data)
 		teardown_live();
 		close(S->img_fd);
 		S->img_fd = -1;
-		S->phase = PH_DONE;
+		S->phase = (S->st.rec_lost || S->st.drops) ? PH_FAILED : PH_DONE;
+		if (S->phase == PH_FAILED)
+			snprintf(S->err, sizeof(S->err),
+				 "pre-images lost: %llu lost, %llu dropped",
+				 (unsigned long long)S->st.rec_lost,
+				 (unsigned long long)S->st.drops);
 		RedisModule_Log(ctx, "notice",
 			"livesnap %s done: total %.1f ms, wp %llu pages, "
-			"captured %llu dup %llu",
+			"captured wp %llu rm %llu unmap %llu dup %llu drops %llu",
 			mode_names[S->mode], S->st.total_ns / 1e6,
 			(unsigned long long)S->st.wp_pages,
 			(unsigned long long)S->st.rec_wp,
-			(unsigned long long)S->st.rec_dup);
+			(unsigned long long)S->st.rec_remove,
+			(unsigned long long)S->st.rec_unmap,
+			(unsigned long long)S->st.rec_dup,
+			(unsigned long long)S->st.drops);
 		return;
 	}
 	if (S->phase == PH_RUNNING)
@@ -993,14 +1156,14 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 
 	m = RedisModule_StringPtrLen(argv[2], NULL);
 	S->mode = -1;
-	for (int i = 0; i < 3; i++)
+	for (int i = 0; i < 4; i++)
 		if (!strcasecmp(m, mode_names[i]))
 			S->mode = i;
 	if (S->mode < 0)
 		return RedisModule_ReplyWithError(ctx, "ERR unknown mode");
 	snprintf(S->path, sizeof(S->path), "%s",
 		 RedisModule_StringPtrLen(argv[3], NULL));
-	S->verify = S->nounpop = false;
+	S->verify = S->noremove = S->nounpop = S->nopurge = false;
 	S->fz_threads = S->default_threads;
 	for (int i = 4; i < argc; i++) {
 		const char *o = RedisModule_StringPtrLen(argv[i], NULL);
@@ -1009,8 +1172,12 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 			S->verify = true;
 			snprintf(S->oracle, sizeof(S->oracle), "%s",
 				 RedisModule_StringPtrLen(argv[++i], NULL));
+		} else if (!strcasecmp(o, "NOREMOVE")) {
+			S->noremove = true;
 		} else if (!strcasecmp(o, "NOUNPOP")) {
 			S->nounpop = true;
+		} else if (!strcasecmp(o, "NOPURGE")) {
+			S->nopurge = true;
 		} else if (!strcasecmp(o, "THREADS") && i + 1 < argc) {
 			long long n;
 
@@ -1025,7 +1192,7 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 	}
 	if (S->mode == M_FORK && S->verify)
 		return RedisModule_ReplyWithError(ctx,
-			"ERR VERIFY needs uffd");
+			"ERR VERIFY needs uffd or bpf");
 
 	memset(&S->st, 0, sizeof(S->st));
 	S->err[0] = 0;
@@ -1035,8 +1202,9 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 		unlink(S->oracle);
 
 	/* --- prepare (may allocate) --- */
-	if (S->mode == M_UFFD) {
+	if (S->mode == M_UFFD || (S->mode == M_BPF && S->nopurge))
 		purge_set(true);
+	if (S->mode == M_UFFD || S->mode == M_BPF) {
 		ret = prepare_live();
 		if (ret) {
 			set_err("prepare", -ret);
@@ -1095,7 +1263,7 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 		goto reply;
 	}
 
-	/* uffd */
+	/* uffd / bpf */
 	t0 = now_ns();
 	for (u32 r = 0; r < S->nregions; r++)
 		if (S->regions[r].kind == RK_COPY)
@@ -1131,7 +1299,7 @@ reply:
 	return REDISMODULE_OK;
 
 fail:
-	if (S->mode == M_UFFD)
+	if (S->mode == M_UFFD || S->mode == M_BPF)
 		teardown_live();
 	else
 		purge_set(false);
@@ -1154,6 +1322,7 @@ static int status_cmd(RedisModuleCtx *ctx)
 		{ "oracle_us", s->oracle_ns / 1000 },
 		{ "register_us", s->register_ns / 1000 },
 		{ "wp_us", s->wp_ns / 1000 },
+		{ "release_us", s->release_ns / 1000 },
 		{ "freeze_threads", (u64)S->fz_threads },
 		{ "fork_us", s->fork_ns / 1000 },
 		{ "total_us", s->total_ns / 1000 },
@@ -1169,8 +1338,13 @@ static int status_cmd(RedisModuleCtx *ctx)
 		{ "skipped_captured", s->skipped_captured },
 		{ "nonresident_pages", s->nonresident_pages },
 		{ "rec_wp", s->rec_wp },
+		{ "rec_remove", s->rec_remove },
+		{ "rec_unmap", s->rec_unmap },
+		{ "rec_zero", s->rec_zero },
+		{ "rec_lost", s->rec_lost },
 		{ "rec_dup", s->rec_dup },
 		{ "rec_unknown", s->rec_unknown },
+		{ "drops", s->drops },
 		{ "uffd_faults", s->uffd_faults },
 		{ "uffd_remove_events", s->uffd_remove_ev },
 		{ "uffd_unmap_events", s->uffd_unmap_ev },
@@ -1187,7 +1361,7 @@ static int status_cmd(RedisModuleCtx *ctx)
 	RedisModule_ReplyWithSimpleString(ctx, "phase");
 	RedisModule_ReplyWithSimpleString(ctx, phase_names[S->phase]);
 	RedisModule_ReplyWithSimpleString(ctx, "mode");
-	RedisModule_ReplyWithSimpleString(ctx, S->mode >= 0 && S->mode < 3 ?
+	RedisModule_ReplyWithSimpleString(ctx, S->mode >= 0 && S->mode < 4 ?
 					  mode_names[S->mode] : "none");
 	RedisModule_ReplyWithSimpleString(ctx, "error");
 	RedisModule_ReplyWithSimpleString(ctx, S->err[0] ? S->err : "");
@@ -1213,11 +1387,53 @@ static int livesnap_cmd(RedisModuleCtx *ctx, RedisModuleString **argv,
 	return RedisModule_ReplyWithError(ctx, "ERR unknown subcommand");
 }
 
+/*
+ * Keep our big buffers out of fork(): libbpf maps the ring buffer with
+ * vm_insert_page (VM_MIXEDMAP), so fork() would copy its page tables, which
+ * would inflate the fork/RDB baselines.  Children never use these.
+ */
+static void dontfork_buffers(RedisModuleCtx *ctx)
+{
+	size_t len;
+	char *p, *end;
+	u64 bytes = 0;
+
+	madvise(S->stage, S->stage_slots * sizeof(struct snap_rec_data),
+		MADV_DONTFORK);
+	if (read_maps(&len))
+		return;
+	for (p = mapsbuf, end = mapsbuf + len; p < end;) {
+		char *nl = memchr(p, '\n', end - p);
+		unsigned long a, b;
+		int consumed = 0;
+
+		if (!nl)
+			nl = end;
+		*nl = 0;
+		/*
+		 * Match the pathname exactly: a substring match would also
+		 * catch files under a path containing "bpf", such as the
+		 * redis-server binary itself, and a forked child would lose
+		 * its code.
+		 */
+		if (sscanf(p, "%lx-%lx %*s %*s %*s %*s %n", &a, &b,
+			   &consumed) == 2 && consumed &&
+		    !strcmp(p + consumed, "anon_inode:bpf-map") &&
+		    b - a >= (1UL << 20) &&
+		    !madvise((void *)a, b - a, MADV_DONTFORK))
+			bytes += b - a;
+		p = nl + 1;
+	}
+	RedisModule_Log(ctx, "notice", "livesnap: %llu MiB of bpf mappings "
+			"marked MADV_DONTFORK", (unsigned long long)(bytes >> 20));
+}
+
 int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv,
 		       int argc)
 {
 	long long buf_mb = 1024, threads = 1;
 	ssize_t n;
+	int err;
 
 	if (RedisModule_Init(ctx, "livesnap", 1, REDISMODULE_APIVER_1) ==
 	    REDISMODULE_ERR)
@@ -1233,11 +1449,13 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv,
 
 	S = shmalloc(sizeof(*S), true);
 	mapsbuf = shmalloc(MAPSBUF_SZ, true);
-	if (!S || !mapsbuf)
+	zero_page = shmalloc(PS, true);
+	if (!S || !mapsbuf || !zero_page)
 		return REDISMODULE_ERR;
 	S->mode = -1;
 	S->uffd = -1;
 	S->img_fd = -1;
+	S->link_fd = -1;
 	S->buf_bytes = (u64)buf_mb << 20;
 	S->default_threads = threads < 1 ? 1 : threads > FZ_MAX_THREADS ?
 			     FZ_MAX_THREADS : threads;
@@ -1249,12 +1467,35 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv,
 		RedisModule_Log(ctx, "warning",
 				"je_mallctl not found: cannot disable purging");
 
-	/* uffd staging ring for captured pages, sized from BUF */
+	/* bpf: load once, ring buffer sized from BUF (power of two) */
+	S->skel = snap_bpf__open();
+	if (!S->skel)
+		return REDISMODULE_ERR;
+	{
+		u64 rb = 1ULL << 20;
+
+		while (rb < S->buf_bytes)
+			rb <<= 1;
+		bpf_map__set_max_entries(S->skel->maps.ring, rb);
+	}
+	err = snap_bpf__load(S->skel);
+	if (err) {
+		RedisModule_Log(ctx, "warning", "bpf load failed: %d", err);
+		return REDISMODULE_ERR;
+	}
+	S->rb = ring_buffer__new(bpf_map__fd(S->skel->maps.ring), rb_cb,
+				 NULL, NULL);
+	if (!S->rb)
+		return REDISMODULE_ERR;
+
+	/* uffd staging ring, same size, populated like the BPF ring */
 	S->stage_slots = S->buf_bytes / sizeof(struct snap_rec_data);
 	S->stage = shmalloc(S->stage_slots * sizeof(struct snap_rec_data),
 			    true);
 	if (!S->stage)
 		return REDISMODULE_ERR;
+
+	dontfork_buffers(ctx);
 
 	if (spawn(scanner_main) || spawn(uffd_main))
 		return REDISMODULE_ERR;

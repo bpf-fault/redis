@@ -1,12 +1,17 @@
-/* Shared between livesnap.c and snapcmp.c. */
+/* Shared between snap.bpf.c, livesnap.c and snapcmp.c. */
 #ifndef SNAP_REC_H
 #define SNAP_REC_H
 
 #define SNAP_PAGE_SIZE 4096
 
-/* A captured pre-image: header, then the page for REC_DATA. */
-enum snap_kind { REC_DATA = 1 };
-enum snap_src { SRC_WP = 1 };
+/* bpf_fault_ops_ctx.fault_type values (anonymous enum in mm_types.h) */
+#define KFAULT_WP 1
+#define KFAULT_REMOVE 2
+#define KFAULT_UNMAP 3
+
+enum snap_kind { REC_DATA = 1, REC_ZERO = 2, REC_LOST = 3 };
+enum snap_src { SRC_WP = 1, SRC_REMOVE = 2, SRC_UNMAP = 3 };
+enum snap_ctr { CTR_WP, CTR_REMOVE, CTR_UNMAP, CTR_DROP, CTR_MAX };
 
 struct snap_rec {
 	__u64 addr;

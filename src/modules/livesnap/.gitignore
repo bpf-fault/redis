@@ -1,1 +1,4 @@
+vmlinux.h
+*.bpf.o
+*.skel.h
 snapcmp
