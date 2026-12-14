@@ -1,14 +1,31 @@
-/* Snapshot image format, shared by livesnap.c and its tools. */
+/* Shared between livesnap.c and snapcmp.c. */
 #ifndef SNAP_REC_H
 #define SNAP_REC_H
+
+#define SNAP_PAGE_SIZE 4096
+
+/* A captured pre-image: header, then the page for REC_DATA. */
+enum snap_kind { REC_DATA = 1 };
+enum snap_src { SRC_WP = 1 };
+
+struct snap_rec {
+	__u64 addr;
+	__u32 kind;
+	__u32 src;
+};
+
+struct snap_rec_data {
+	struct snap_rec hdr;
+	__u8 data[SNAP_PAGE_SIZE];
+};
 
 /* Image file layout: header, region table, page-aligned region data. */
 #define SNAP_MAGIC "LSNAPv1\0"
 #define SNAP_MAX_REGIONS 8192
 
 enum snap_region_kind {
-	RK_WP = 1,	/* anonymous memory */
-	RK_COPY = 2,	/* file-backed private (.data) */
+	RK_WP = 1,	/* anonymous, write-protected and streamed */
+	RK_COPY = 2,	/* file-backed private (.data), copied at freeze */
 };
 
 struct snap_img_region {
