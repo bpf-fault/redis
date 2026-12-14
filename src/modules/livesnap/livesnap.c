@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * livesnap: memory snapshots of a running Redis, as a module.
+ * livesnap: forkless live memory snapshots of a running Redis, as a module.
  *
- *   LIVESNAP START <sync|fork> <path>
+ *   LIVESNAP START <sync|fork|uffd> <path> [VERIFY <oracle-path>]
+ *                  [NOUNPOP] [THREADS n]
  *   LIVESNAP STATUS
  *
  * The snapshot is a raw image of the process's private writable memory:
@@ -12,16 +13,36 @@
  *
  *   sync  stop-the-world: write everything, then reply.
  *   fork  fork a child (RedisModule_Fork) that writes the image (COW).
+ *   uffd  live, userfaultfd write protection (backend_uffd.c).
  *
- * These are the baselines for live snapshot modes, which write the same
- * image format.
+ * Live modes write-protect the heap at the freeze (THREADS n: on n threads;
+ * default: the module's THREADS load argument, default 1), and a scanner
+ * thread streams all pages to the image while Redis keeps running: it
+ * drains the pre-images the backend captured, writes resident pages that
+ * have not been captured, and un-protects chunk by chunk.  A page captured
+ * before the scanner reaches it is skipped; one captured while or after
+ * the scanner wrote it is drained later and overwrites the scanner's copy.
+ * Either way the image slot ends up holding the contents at freeze time.
+ * The backend only decides how pages are protected and how pre-images are
+ * captured (struct snap_backend).
+ *
+ * VERIFY additionally writes a stop-the-world image at the same freeze
+ * point; snapcmp then compares the two byte for byte.
+ *
+ * All mutable module state lives in MAP_SHARED mappings (see livesnap.h)
+ * and worker threads run on MAP_SHARED stacks.  Workers avoid malloc and
+ * stdio.
  */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/futex.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -29,9 +50,15 @@
 
 struct state *S;
 char *mapsbuf;
+static RedisModuleTimerID timer_id;
+static int (*je_mallctl_p)(const char *, void *, size_t *, void *, size_t);
 
 static const char *mode_names[] = { "sync", "fork" };
-static const char *phase_names[] = { "idle", "running", "done", "failed" };
+static const char *phase_names[] = { "idle", "running", "scan_done", "done",
+				     "failed" };
+static const struct snap_backend *backends[] = {
+	&uffd_backend,
+};
 
 u64 now_ns(void)
 {
@@ -50,6 +77,16 @@ void *shmalloc(size_t sz, bool populate)
 	return p == MAP_FAILED ? NULL : p;
 }
 
+int futex_wait(volatile int *addr, int val)
+{
+	return syscall(SYS_futex, addr, FUTEX_WAIT, val, NULL, NULL, 0);
+}
+
+int futex_wake(volatile int *addr)
+{
+	return syscall(SYS_futex, addr, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+}
+
 void set_err(const char *what, int err)
 {
 	snprintf(S->err, sizeof(S->err), "%s: %s", what, strerror(err));
@@ -59,7 +96,7 @@ static const char *mode_name(void)
 {
 	if (S->mode < 0)
 		return "none";
-	return mode_names[S->mode];
+	return S->mode == M_LIVE ? S->be->name : mode_names[S->mode];
 }
 
 /* ------------------------------------------------------------------ */
@@ -84,27 +121,44 @@ static int pwrite_all(int fd, const void *buf, size_t len, off_t off)
 	return 0;
 }
 
+static inline bool bit_test(u64 i)
+{
+	return S->bitmap[i >> 6] & (1ULL << (i & 63));
+}
+
+static inline void bit_set(u64 i)
+{
+	S->bitmap[i >> 6] |= 1ULL << (i & 63);
+}
+
 /*
- * Write the resident pages of [addr, addr+len) (len <= CHUNK) from memory
- * to the image at @off; non-resident pages stay holes (zeroes).  Returns
- * pages written.
+ * Write the resident pages of [addr, addr+len) (len <= CHUNK) from live
+ * memory to the image at @off.  If @bit_base != ~0, skip pages whose
+ * pre-image was already captured.  Returns pages written.
  */
-static u64 write_resident(int fd, char *addr, u64 len, u64 off)
+static u64 write_resident(int fd, char *addr, u64 len, u64 off, u64 bit_base)
 {
 	unsigned char vec[CHUNK_PAGES];
 	u64 npages = len / PS, written = 0, i = 0;
 
-	if (mincore(addr, len, vec))
+	if (mincore(addr, len, vec)) {
+		/* ENOMEM: (part of) the range was unmapped after freeze. */
 		return 0;
+	}
 	while (i < npages) {
 		u64 j;
 
-		if (!(vec[i] & 1)) {
-			S->st.nonresident_pages++;
+		if (!(vec[i] & 1) ||
+		    (bit_base != ~0ULL && bit_test(bit_base + i))) {
+			if (!(vec[i] & 1))
+				S->st.nonresident_pages++;
+			else
+				S->st.skipped_captured++;
 			i++;
 			continue;
 		}
-		for (j = i + 1; j < npages && (vec[j] & 1); j++)
+		for (j = i + 1; j < npages && (vec[j] & 1) &&
+		     !(bit_base != ~0ULL && bit_test(bit_base + j)); j++)
 			;
 		if (pwrite_all(fd, addr + i * PS, (j - i) * PS, off + i * PS) == 0) {
 			written += j - i;
@@ -115,7 +169,7 @@ static u64 write_resident(int fd, char *addr, u64 len, u64 off)
 	return written;
 }
 
-/* Write every region straight from memory. */
+/* Write every region straight from memory (sync, oracle, fork child). */
 static int write_all_regions(int fd)
 {
 	for (u32 r = 0; r < S->nregions; r++) {
@@ -126,7 +180,7 @@ static int write_all_regions(int fd)
 
 			S->st.scanned_pages +=
 				write_resident(fd, (char *)rg->start + o, l,
-					       rg->file_off + o);
+					       rg->file_off + o, ~0ULL);
 		}
 	}
 	return 0;
@@ -134,7 +188,7 @@ static int write_all_regions(int fd)
 
 static int write_header(int fd, bool complete)
 {
-	char *buf = S->hdrbuf;
+	char *buf = (char *)S->copyarena + S->copyarena_sz - S->data_off;
 	struct snap_img_hdr *h = (struct snap_img_hdr *)buf;
 	struct snap_img_region *ir = (struct snap_img_region *)(h + 1);
 
@@ -204,20 +258,21 @@ int read_maps(size_t *lenp)
 }
 
 /*
- * Build the region table: private writable mappings only, anonymous ones
- * (incl. [heap] and [anon:...]) and the executable's file-backed .data.
- * Our own state and buffers are MAP_SHARED (rw-s) and thus excluded.
+ * Build the region table.  Only private writable mappings: anonymous ones
+ * (incl. [heap] and [anon:...]) are write-protected and streamed, the
+ * executable's file-backed .data is copied at freeze.  Our own state,
+ * buffers and thread stacks are MAP_SHARED (rw-s) and thus excluded.
  */
 static int parse_regions(void)
 {
 	size_t len;
 	char *p, *end;
-	u64 off;
+	u64 off, bits = 0;
 	int ret = read_maps(&len);
 
 	if (ret)
 		return ret;
-	S->nregions = 0;
+	S->nregions = S->nwp = S->nrng = 0;
 	p = mapsbuf;
 	end = mapsbuf + len;
 	while (p < end) {
@@ -252,9 +307,24 @@ static int parse_regions(void)
 		rg->start = a;
 		rg->len = b - a;
 		rg->kind = kind;
+		rg->copybuf = NULL;
 		q = *path ? path : "[anon]";
 		snprintf(rg->name, sizeof(rg->name), "%s",
 			 strrchr(q, '/') ? strrchr(q, '/') + 1 : q);
+		if (kind == RK_WP) {
+			rg->bit_base = bits;
+			bits += rg->len / PS;
+			S->wp_idx[S->nwp++] = S->nregions;
+			/* coalesce adjacent WP mappings for registration */
+			if (S->nrng && S->rng_start[S->nrng - 1] +
+					       S->rng_len[S->nrng - 1] == a) {
+				S->rng_len[S->nrng - 1] += b - a;
+			} else {
+				S->rng_start[S->nrng] = a;
+				S->rng_len[S->nrng] = b - a;
+				S->nrng++;
+			}
+		}
 		S->nregions++;
 next:
 		p = nl + 1;
@@ -265,19 +335,340 @@ next:
 		       S->nregions * sizeof(struct snap_img_region) + PS - 1) &
 		      ~(PS - 1);
 	off = 0;
+	S->st.copy_bytes = S->st.wp_pages = 0;
 	for (u32 r = 0; r < S->nregions; r++) {
 		S->regions[r].file_off = S->data_off + off;
 		off += S->regions[r].len;
+		if (S->regions[r].kind == RK_COPY)
+			S->st.copy_bytes += S->regions[r].len;
+		else
+			S->st.wp_pages += S->regions[r].len / PS;
 	}
 	S->total_len = off;
 	S->st.image_len = S->data_off + off;
 	S->st.nregions = S->nregions;
+	S->st.nwp = S->nwp;
+	S->st.ncopy = S->nregions - S->nwp;
 
-	if (S->hdrbuf)
-		munmap(S->hdrbuf, S->hdrbuf_sz);
-	S->hdrbuf_sz = S->data_off;
-	S->hdrbuf = shmalloc(S->hdrbuf_sz, true);
-	return S->hdrbuf ? 0 : -ENOMEM;
+	/* bitmap */
+	if (S->bitmap)
+		munmap(S->bitmap, S->bitmap_bytes);
+	S->bitmap_bytes = ((bits + 63) / 64 * 8 + PS - 1) & ~(PS - 1);
+	if (!S->bitmap_bytes)
+		S->bitmap_bytes = PS;
+	S->bitmap = shmalloc(S->bitmap_bytes, true);
+	if (!S->bitmap)
+		return -ENOMEM;
+
+	/* copy arena: .data copies + header scratch */
+	if (S->copyarena)
+		munmap(S->copyarena, S->copyarena_sz);
+	S->copyarena_sz = S->st.copy_bytes + S->data_off;
+	S->copyarena = shmalloc(S->copyarena_sz, true);
+	if (!S->copyarena)
+		return -ENOMEM;
+	off = 0;
+	for (u32 r = 0; r < S->nregions; r++)
+		if (S->regions[r].kind == RK_COPY) {
+			S->regions[r].copybuf = S->copyarena + off;
+			off += S->regions[r].len;
+		}
+	return 0;
+}
+
+/* Region lookup for a captured page: binary search over WP regions. */
+static struct region *find_wp(u64 addr)
+{
+	int lo = 0, hi = (int)S->nwp - 1;
+
+	while (lo <= hi) {
+		int mid = (lo + hi) / 2;
+		struct region *rg = &S->regions[S->wp_idx[mid]];
+
+		if (addr < rg->start)
+			hi = mid - 1;
+		else if (addr >= rg->start + rg->len)
+			lo = mid + 1;
+		else
+			return rg;
+	}
+	return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Captured pre-images                                                 */
+
+void apply_rec(const struct snap_rec *h, const void *data)
+{
+	struct region *rg = find_wp(h->addr);
+	u64 idx, off;
+
+	S->st.rec_wp++;
+	if (!rg) {
+		S->st.rec_unknown++;
+		return;
+	}
+	idx = rg->bit_base + (h->addr - rg->start) / PS;
+	if (bit_test(idx)) {
+		/* first capture wins: later ones see post-freeze data */
+		S->st.rec_dup++;
+		return;
+	}
+	bit_set(idx);
+	off = rg->file_off + (h->addr - rg->start);
+	pwrite_all(S->img_fd, data, PS, off);
+	S->st.bytes_written += PS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Scanner thread                                                      */
+
+static void scan(void)
+{
+	u64 t0 = now_ns();
+
+	/* .data copies taken at freeze */
+	for (u32 r = 0; r < S->nregions; r++)
+		if (S->regions[r].kind == RK_COPY)
+			pwrite_all(S->img_fd, S->regions[r].copybuf,
+				   S->regions[r].len, S->regions[r].file_off);
+
+	for (u32 w = 0; w < S->nwp; w++) {
+		struct region *rg = &S->regions[S->wp_idx[w]];
+
+		for (u64 o = 0; o < rg->len; o += CHUNK) {
+			u64 l = rg->len - o < CHUNK ? rg->len - o : CHUNK;
+
+			S->be->drain();
+			S->st.scanned_pages +=
+				write_resident(S->img_fd, (char *)rg->start + o,
+					       l, rg->file_off + o,
+					       rg->bit_base + o / PS);
+			if (S->be->protect(rg->start + o, l, false))
+				S->st.resolve_errors++;
+		}
+	}
+	/* Everything is resolved; anything captured is already queued. */
+	S->be->drain();
+	S->st.scan_ns = now_ns() - t0;
+
+	t0 = now_ns();
+	fdatasync(S->img_fd);
+	write_header(S->img_fd, true);
+	fdatasync(S->img_fd);
+	S->st.sync_ns = now_ns() - t0;
+	S->st.total_ns = now_ns() - S->freeze_t0;
+}
+
+
+static void *scanner_main(void *arg)
+{
+	int seen = 0;
+
+	for (;;) {
+		while (S->go_seq == seen && !S->stop)
+			futex_wait(&S->go_seq, seen);
+		if (S->stop)
+			return NULL;
+		seen = S->go_seq;
+		scan();
+		__atomic_store_n(&S->phase, PH_SCAN_DONE, __ATOMIC_RELEASE);
+	}
+}
+
+/* Start a detached thread on a MAP_SHARED stack. */
+int spawn(void *(*fn)(void *), void *arg)
+{
+	pthread_attr_t attr;
+	pthread_t t;
+	void *stk = shmalloc(STACK_SZ, false);
+	int ret;
+
+	if (!stk)
+		return -ENOMEM;
+	pthread_attr_init(&attr);
+	pthread_attr_setstack(&attr, stk, STACK_SZ);
+	ret = pthread_create(&t, &attr, fn, arg);
+	pthread_attr_destroy(&attr);
+	if (ret)
+		return -ret;
+	pthread_detach(t);
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* jemalloc purging control (for backends that cannot save purged pages) */
+
+static void purge_set(bool disable)
+{
+	char name[64];
+	size_t sz;
+
+	if (!je_mallctl_p)
+		return;
+	if (disable) {
+		ssize_t off = -1;
+
+		sz = sizeof(S->narenas);
+		if (je_mallctl_p("arenas.narenas", &S->narenas, &sz, NULL, 0))
+			return;
+		if (S->narenas > 256)
+			S->narenas = 256;
+		for (unsigned i = 0; i < S->narenas; i++) {
+			sz = sizeof(ssize_t);
+			snprintf(name, sizeof(name), "arena.%u.dirty_decay_ms", i);
+			if (je_mallctl_p(name, &S->saved_dirty[i], &sz, &off,
+					 sizeof(off)))
+				S->saved_dirty[i] = INT64_MIN;
+			sz = sizeof(ssize_t);
+			snprintf(name, sizeof(name), "arena.%u.muzzy_decay_ms", i);
+			if (je_mallctl_p(name, &S->saved_muzzy[i], &sz, &off,
+					 sizeof(off)))
+				S->saved_muzzy[i] = INT64_MIN;
+		}
+		S->purge_disabled = true;
+	} else if (S->purge_disabled) {
+		for (unsigned i = 0; i < S->narenas; i++) {
+			if (S->saved_dirty[i] != INT64_MIN) {
+				snprintf(name, sizeof(name),
+					 "arena.%u.dirty_decay_ms", i);
+				je_mallctl_p(name, NULL, NULL, &S->saved_dirty[i],
+					     sizeof(ssize_t));
+			}
+			if (S->saved_muzzy[i] != INT64_MIN) {
+				snprintf(name, sizeof(name),
+					 "arena.%u.muzzy_decay_ms", i);
+				je_mallctl_p(name, NULL, NULL, &S->saved_muzzy[i],
+					     sizeof(ssize_t));
+			}
+		}
+		S->purge_disabled = false;
+	}
+}
+
+static void teardown_live(void)
+{
+	S->be->teardown();
+	purge_set(false);
+}
+
+/* ------------------------------------------------------------------ */
+/* Parallel freeze                                                     */
+
+/* Protect pieces until none are left. */
+static void fz_work(void)
+{
+	for (;;) {
+		u32 i = __atomic_fetch_add(&S->fz_next, 1, __ATOMIC_RELAXED);
+		int ret;
+
+		if (i >= S->npieces)
+			return;
+		ret = S->be->protect(S->piece_start[i], S->piece_len[i], true);
+		if (ret)
+			S->fz_err = ret;
+	}
+}
+
+static void *fz_main(void *arg)
+{
+	int seen = 0;
+
+	for (;;) {
+		while (S->fz_seq == seen && !S->stop)
+			futex_wait(&S->fz_seq, seen);
+		if (S->stop)
+			return NULL;
+		seen = S->fz_seq;
+		/* only the first fz_threads workers take part */
+		if ((long)arg < S->fz_threads) {
+			fz_work();
+			if (__atomic_sub_fetch(&S->fz_pending, 1,
+					       __ATOMIC_RELEASE) == 0)
+				futex_wake(&S->fz_pending);
+		}
+	}
+}
+
+/* Write-protect S->piece_* on fz_threads threads; wait for completion. */
+static void run_pieces(void)
+{
+	S->fz_err = 0;
+	S->fz_next = 0;
+	if (S->fz_threads <= 1 || S->npieces < 2) {
+		fz_work();
+		return;
+	}
+	S->fz_pending = S->fz_threads;
+	__atomic_add_fetch(&S->fz_seq, 1, __ATOMIC_RELEASE);
+	futex_wake(&S->fz_seq);
+	for (;;) {
+		int p = __atomic_load_n(&S->fz_pending, __ATOMIC_ACQUIRE);
+
+		if (!p)
+			break;
+		futex_wait(&S->fz_pending, p);
+	}
+}
+
+/* Called inside the freeze: register all WP ranges and protect them. */
+static int protect_all(void)
+{
+	u64 t0 = now_ns();
+
+	for (u32 i = 0; i < S->nrng; i++) {
+		int ret = S->be->register_range(S->rng_start[i], S->rng_len[i]);
+
+		if (ret) {
+			set_err("register", -ret);
+			return ret;
+		}
+	}
+	S->st.register_ns = now_ns() - t0;
+
+	t0 = now_ns();
+	S->npieces = 0;
+	for (u32 i = 0; i < S->nrng; i++)
+		for (u64 o = 0; o < S->rng_len[i]; o += FZ_PIECE) {
+			if (S->npieces == FZ_MAX_PIECES) {
+				set_err("write-protect", E2BIG);
+				return -E2BIG;
+			}
+			S->piece_start[S->npieces] = S->rng_start[i] + o;
+			S->piece_len[S->npieces] = S->rng_len[i] - o < FZ_PIECE ?
+						   S->rng_len[i] - o : FZ_PIECE;
+			S->npieces++;
+		}
+	run_pieces();
+	S->st.wp_ns = now_ns() - t0;
+	if (S->fz_err) {
+		set_err("write-protect", -S->fz_err);
+		return S->fz_err;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Commands                                                            */
+
+static int oracle_dump(void)
+{
+	u64 t0 = now_ns();
+	int fd = open_image(S->oracle);
+
+	if (fd < 0) {
+		set_err("open oracle", -fd);
+		return fd;
+	}
+	write_all_regions(fd);
+	write_header(fd, true);
+	fdatasync(fd);
+	close(fd);
+	S->st.oracle_ns = now_ns() - t0;
+	S->st.scanned_pages = 0;	/* oracle pages are not the scan */
+	S->st.nonresident_pages = 0;
+	S->st.bytes_written = 0;
+	return 0;
 }
 
 static void fork_done(int exitcode, int bysignal, void *ud)
@@ -289,33 +680,112 @@ static void fork_done(int exitcode, int bysignal, void *ud)
 			 exitcode, bysignal);
 }
 
+static int timer_cb_arm(RedisModuleCtx *ctx);
+
+static void timer_cb(RedisModuleCtx *ctx, void *data)
+{
+	timer_id = 0;
+	if (S->phase == PH_SCAN_DONE) {
+		teardown_live();
+		close(S->img_fd);
+		S->img_fd = -1;
+		S->phase = PH_DONE;
+		RedisModule_Log(ctx, "notice",
+			"livesnap %s done: total %.1f ms, wp %llu pages, "
+			"captured %llu dup %llu",
+			mode_name(), S->st.total_ns / 1e6,
+			(unsigned long long)S->st.wp_pages,
+			(unsigned long long)S->st.rec_wp,
+			(unsigned long long)S->st.rec_dup);
+		return;
+	}
+	if (S->phase == PH_RUNNING)
+		timer_cb_arm(ctx);
+}
+
+static int timer_cb_arm(RedisModuleCtx *ctx)
+{
+	timer_id = RedisModule_CreateTimer(ctx, 2, timer_cb, NULL);
+	return 0;
+}
+
 static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 {
 	const char *m;
 	u64 t_cmd = now_ns(), t0;
 	int ret;
-	int fd;
 
-	if (S->phase == PH_RUNNING)
+	if (S->phase == PH_RUNNING || S->phase == PH_SCAN_DONE)
 		return RedisModule_ReplyWithError(ctx, "ERR snapshot in progress");
-	if (argc != 4)
+	if (argc < 4)
 		return RedisModule_WrongArity(ctx);
 
 	m = RedisModule_StringPtrLen(argv[2], NULL);
 	S->mode = -1;
+	S->be = NULL;
 	for (int i = 0; i < 2; i++)
 		if (!strcasecmp(m, mode_names[i]))
 			S->mode = i;
+	for (u32 i = 0; i < sizeof(backends) / sizeof(backends[0]); i++)
+		if (!strcasecmp(m, backends[i]->name)) {
+			S->mode = M_LIVE;
+			S->be = backends[i];
+		}
 	if (S->mode < 0)
 		return RedisModule_ReplyWithError(ctx, "ERR unknown mode");
 	snprintf(S->path, sizeof(S->path), "%s",
 		 RedisModule_StringPtrLen(argv[3], NULL));
+	S->verify = S->nounpop = false;
+	S->fz_threads = 0;		/* 0: not given, see below */
+	for (int i = 4; i < argc; i++) {
+		const char *o = RedisModule_StringPtrLen(argv[i], NULL);
+
+		if (!strcasecmp(o, "VERIFY") && i + 1 < argc) {
+			S->verify = true;
+			snprintf(S->oracle, sizeof(S->oracle), "%s",
+				 RedisModule_StringPtrLen(argv[++i], NULL));
+		} else if (!strcasecmp(o, "NOUNPOP")) {
+			S->nounpop = true;
+		} else if (!strcasecmp(o, "THREADS") && i + 1 < argc) {
+			long long n;
+
+			if (RedisModule_StringToLongLong(argv[++i], &n) ==
+			    REDISMODULE_ERR || n < 1 || n > FZ_MAX_THREADS)
+				return RedisModule_ReplyWithError(ctx,
+					"ERR THREADS must be 1..32");
+			S->fz_threads = n;
+		} else {
+			return RedisModule_ReplyWithError(ctx, "ERR bad option");
+		}
+	}
+	if (S->mode == M_FORK && S->verify)
+		return RedisModule_ReplyWithError(ctx,
+			"ERR VERIFY needs a live mode");
+	/*
+	 * Default thread count: the module's THREADS setting.
+	 */
+	if (!S->fz_threads)
+		S->fz_threads = S->default_threads;
 
 	memset(&S->st, 0, sizeof(S->st));
 	S->err[0] = 0;
+	S->img_fd = -1;
 	unlink(S->path);
+	if (S->verify)
+		unlink(S->oracle);
 
-	/* --- freeze --- */
+	/* --- prepare (may allocate) --- */
+	if (S->mode == M_LIVE) {
+		if (!S->be->saves_discarded)
+			purge_set(true);
+		ret = S->be->prepare();
+		if (ret) {
+			set_err("prepare", -ret);
+			goto fail;
+		}
+	}
+
+	/* --- freeze: nothing below may write to snapshotted memory --- */
 	S->freeze_t0 = t0 = now_ns();
 	ret = parse_regions();
 	if (ret) {
@@ -325,39 +795,70 @@ static int start_cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 	S->st.maps_ns = now_ns() - t0;
 
 	if (S->mode == M_SYNC) {
-		fd = open_image(S->path);
-		if (fd < 0) {
-			set_err("open image", -fd);
+		S->img_fd = open_image(S->path);
+		if (S->img_fd < 0) {
+			set_err("open image", -S->img_fd);
 			goto fail;
 		}
-		write_all_regions(fd);
-		write_header(fd, true);
-		fdatasync(fd);
-		close(fd);
+		write_all_regions(S->img_fd);
+		write_header(S->img_fd, true);
+		fdatasync(S->img_fd);
+		close(S->img_fd);
+		S->img_fd = -1;
 		S->st.freeze_ns = S->st.total_ns = now_ns() - S->freeze_t0;
 		S->phase = PH_DONE;
 		goto reply;
 	}
 
-	t0 = now_ns();
-	ret = RedisModule_Fork(fork_done, NULL);
-	if (ret == 0) {
-		fd = open_image(S->path);
-		if (fd < 0)
-			RedisModule_ExitFromChild(1);
-		write_all_regions(fd);
-		write_header(fd, true);
-		fdatasync(fd);
-		close(fd);
-		RedisModule_ExitFromChild(0);
+	if (S->mode == M_FORK) {
+		int pid;
+
+		t0 = now_ns();
+		pid = RedisModule_Fork(fork_done, NULL);
+		if (pid == 0) {
+			int fd = open_image(S->path);
+
+			if (fd < 0)
+				RedisModule_ExitFromChild(1);
+			write_all_regions(fd);
+			write_header(fd, true);
+			fdatasync(fd);
+			close(fd);
+			RedisModule_ExitFromChild(0);
+		}
+		if (pid < 0) {
+			set_err("fork", errno);
+			goto fail;
+		}
+		S->st.fork_ns = now_ns() - t0;
+		S->st.freeze_ns = now_ns() - S->freeze_t0;
+		S->phase = PH_RUNNING;
+		goto reply;
 	}
-	if (ret < 0) {
-		set_err("fork", errno);
+
+	/* live */
+	t0 = now_ns();
+	for (u32 r = 0; r < S->nregions; r++)
+		if (S->regions[r].kind == RK_COPY)
+			memcpy(S->regions[r].copybuf,
+			       (void *)S->regions[r].start, S->regions[r].len);
+	S->st.copy_ns = now_ns() - t0;
+	S->img_fd = open_image(S->path);
+	if (S->img_fd < 0) {
+		set_err("open image", -S->img_fd);
 		goto fail;
 	}
-	S->st.fork_ns = now_ns() - t0;
-	S->st.freeze_ns = now_ns() - S->freeze_t0;
+	if (S->verify && oracle_dump())
+		goto fail;
+	ret = protect_all();
+	if (ret)
+		goto fail;
+	S->st.freeze_ns = now_ns() - S->freeze_t0 - S->st.oracle_ns;
+
 	S->phase = PH_RUNNING;
+	__atomic_add_fetch(&S->go_seq, 1, __ATOMIC_RELEASE);
+	futex_wake(&S->go_seq);
+	timer_cb_arm(ctx);
 
 reply:
 	S->st.cmd_ns = now_ns() - t_cmd;
@@ -371,6 +872,13 @@ reply:
 	return REDISMODULE_OK;
 
 fail:
+	if (S->mode == M_LIVE)
+		teardown_live();
+	else
+		purge_set(false);
+	if (S->img_fd >= 0)
+		close(S->img_fd);
+	S->img_fd = -1;
 	S->phase = PH_FAILED;
 	return RedisModule_ReplyWithError(ctx, S->err[0] ? S->err :
 					  "ERR livesnap failed");
@@ -383,13 +891,36 @@ static int status_cmd(RedisModuleCtx *ctx)
 		{ "cmd_us", s->cmd_ns / 1000 },
 		{ "freeze_us", s->freeze_ns / 1000 },
 		{ "maps_us", s->maps_ns / 1000 },
+		{ "copy_us", s->copy_ns / 1000 },
+		{ "oracle_us", s->oracle_ns / 1000 },
+		{ "register_us", s->register_ns / 1000 },
+		{ "wp_us", s->wp_ns / 1000 },
+		{ "freeze_threads", (u64)S->fz_threads },
 		{ "fork_us", s->fork_ns / 1000 },
 		{ "total_us", s->total_ns / 1000 },
+		{ "scan_us", s->scan_ns / 1000 },
+		{ "sync_us", s->sync_ns / 1000 },
+		{ "wp_pages", s->wp_pages },
+		{ "copy_bytes", s->copy_bytes },
 		{ "image_len", s->image_len },
 		{ "regions", s->nregions },
+		{ "wp_regions", s->nwp },
+		{ "wp_ranges", S->nrng },
 		{ "scanned_pages", s->scanned_pages },
+		{ "skipped_captured", s->skipped_captured },
 		{ "nonresident_pages", s->nonresident_pages },
+		{ "rec_wp", s->rec_wp },
+		{ "rec_dup", s->rec_dup },
+		{ "rec_unknown", s->rec_unknown },
+		{ "uffd_faults", s->uffd_faults },
+		{ "uffd_remove_events", s->uffd_remove_ev },
+		{ "uffd_unmap_events", s->uffd_unmap_ev },
+		{ "stage_full_spins", s->stage_full_spins },
+		{ "resolve_errors", s->resolve_errors },
 		{ "bytes_written", s->bytes_written },
+		{ "max_backlog", s->max_backlog },
+		{ "wp_eagain", s->wp_eagain },
+		{ "resolve_eagain", s->resolve_eagain },
 	};
 	int n = sizeof(kv) / sizeof(kv[0]);
 
@@ -427,23 +958,54 @@ __attribute__((visibility("default")))
 int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv,
 		       int argc)
 {
+	long long buf_mb = 1024, threads = 1;
 	ssize_t n;
 
 	if (RedisModule_Init(ctx, "livesnap", 1, REDISMODULE_APIVER_1) ==
 	    REDISMODULE_ERR)
 		return REDISMODULE_ERR;
+	for (int i = 0; i + 1 < argc; i += 2) {
+		const char *k = RedisModule_StringPtrLen(argv[i], NULL);
+
+		if (!strcasecmp(k, "BUF"))
+			RedisModule_StringToLongLong(argv[i + 1], &buf_mb);
+		else if (!strcasecmp(k, "THREADS"))
+			RedisModule_StringToLongLong(argv[i + 1], &threads);
+	}
+
 	S = shmalloc(sizeof(*S), true);
 	mapsbuf = shmalloc(MAPSBUF_SZ, true);
 	if (!S || !mapsbuf)
 		return REDISMODULE_ERR;
 	S->mode = -1;
+	S->img_fd = -1;
+	S->buf_bytes = (u64)buf_mb << 20;
+	S->default_threads = threads < 1 ? 1 : threads > FZ_MAX_THREADS ?
+			     FZ_MAX_THREADS : threads;
 	n = readlink("/proc/self/exe", S->exe, sizeof(S->exe) - 1);
 	if (n > 0)
 		S->exe[n] = 0;
+	je_mallctl_p = dlsym(RTLD_DEFAULT, "je_mallctl");
+	if (!je_mallctl_p)
+		RedisModule_Log(ctx, "warning",
+				"je_mallctl not found: cannot disable purging");
+
+	for (u32 i = 0; i < sizeof(backends) / sizeof(backends[0]); i++)
+		if (backends[i]->init(ctx)) {
+			RedisModule_Log(ctx, "warning", "livesnap: %s init failed",
+					backends[i]->name);
+			return REDISMODULE_ERR;
+		}
+	if (spawn(scanner_main, NULL))
+		return REDISMODULE_ERR;
+	for (long i = 0; i < FZ_MAX_THREADS; i++)
+		if (spawn(fz_main, (void *)i))
+			return REDISMODULE_ERR;
 
 	if (RedisModule_CreateCommand(ctx, "livesnap", livesnap_cmd,
 				      "admin", 0, 0, 0) == REDISMODULE_ERR)
 		return REDISMODULE_ERR;
-	RedisModule_Log(ctx, "notice", "livesnap loaded");
+	RedisModule_Log(ctx, "notice", "livesnap loaded, buffer %llu MiB",
+			(unsigned long long)buf_mb);
 	return REDISMODULE_OK;
 }

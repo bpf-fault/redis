@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * livesnap: state and helpers.
+ * livesnap: state and helpers shared by the core (livesnap.c) and the live
+ * snapshot backends (backend_*.c).
  */
 #ifndef LIVESNAP_H
 #define LIVESNAP_H
@@ -15,47 +16,123 @@
 #include "snap_rec.h"
 
 #define PS 4096UL
-#define CHUNK_PAGES 512UL		/* write granularity: 2 MiB */
+#define CHUNK_PAGES 512UL		/* scanner granularity: 2 MiB */
 #define CHUNK (CHUNK_PAGES * PS)
 #define MAPSBUF_SZ (16UL << 20)
+#define STACK_SZ (8UL << 20)
+#define FZ_MAX_THREADS 32
+#define FZ_PIECE (32UL << 20)
+#define FZ_MAX_PIECES (1U << 17)	/* 4 TiB of WP ranges */
 
 typedef uint64_t u64;
 typedef uint32_t u32;
 
-enum { M_SYNC, M_FORK };
-enum { PH_IDLE, PH_RUNNING, PH_DONE, PH_FAILED };
+enum { M_SYNC, M_FORK, M_LIVE };
+enum { PH_IDLE, PH_RUNNING, PH_SCAN_DONE, PH_DONE, PH_FAILED };
 
 struct region {
-	u64 start, len, file_off;
+	u64 start, len, file_off, bit_base;
 	u32 kind;
 	char name[48];
+	void *copybuf;
 };
 
 struct stats {
+	/* main thread */
 	u64 cmd_ns;		/* whole START command (main thread busy) */
-	u64 freeze_ns;		/* main-thread stall */
-	u64 maps_ns, fork_ns;
+	u64 freeze_ns;		/* parse..WP enable, excluding the oracle */
+	u64 maps_ns, copy_ns, oracle_ns, register_ns, wp_ns, fork_ns;
+	/* background */
 	u64 total_ns;		/* freeze start .. image durable */
-	u64 image_len, scanned_pages, nonresident_pages, bytes_written;
-	u32 nregions;
+	u64 scan_ns, sync_ns;
+	u64 wp_pages, copy_bytes, image_len;
+	u64 scanned_pages, skipped_captured, nonresident_pages;
+	u64 rec_wp, rec_dup, rec_unknown;
+	u64 resolve_errors, bytes_written, max_backlog;
+	u32 nregions, nwp, ncopy;
+	/* uffd backend */
+	u64 uffd_faults, uffd_remove_ev, uffd_unmap_ev, stage_full_spins;
+	u64 wp_eagain;		/* WP retried: event in flight */
+	u64 resolve_eagain;	/* handler resolve hit EAGAIN: woke instead */
 };
+
+/*
+ * A live snapshot backend: how pages are write-protected and how their
+ * pre-images (contents at freeze time) reach the image.  The core calls
+ * init() at load; per snapshot prepare() in START, register_range() and
+ * protect() inside the freeze, drain() and protect(.., false) on the
+ * scanner thread while it streams the image, and teardown() on the main
+ * thread when the snapshot ends or fails.
+ */
+struct snap_backend {
+	const char *name;
+	/* pages discarded mid-snapshot are saved; else purging is turned off */
+	bool saves_discarded;
+	int (*init)(RedisModuleCtx *ctx);
+	/* START, before the freeze: may allocate */
+	int (*prepare)(void);
+	int (*register_range)(u64 start, u64 len);
+	/* (un)protect; called from several threads at once */
+	int (*protect)(u64 start, u64 len, bool enable);
+	/* apply captured pre-images with apply_rec() (scanner thread) */
+	void (*drain)(void);
+	void (*teardown)(void);
+};
+
+extern const struct snap_backend uffd_backend;
 
 struct state {
 	volatile int phase;
+	volatile int go_seq;		/* futex: scanner work counter */
+	volatile int stop;
 
 	int mode;
-	char path[PATH_MAX], exe[PATH_MAX], err[256];
+	const struct snap_backend *be;	/* M_LIVE */
+	bool verify, nounpop;
+	char path[PATH_MAX], oracle[PATH_MAX], exe[PATH_MAX], err[256];
+	int img_fd;
 	u64 freeze_t0;
 
 	struct region regions[SNAP_MAX_REGIONS];
 	u32 nregions;
 	u64 total_len, data_off;
-	char *hdrbuf;			/* header + region table */
-	u64 hdrbuf_sz;
+	u32 wp_idx[SNAP_MAX_REGIONS];	/* indices of RK_WP regions */
+	u32 nwp;
+	/* coalesced WP ranges, for registration */
+	u64 rng_start[SNAP_MAX_REGIONS], rng_len[SNAP_MAX_REGIONS];
+	u32 nrng;
+
+	u64 *bitmap;			/* captured pre-images, per WP page */
+	u64 bitmap_bytes;
+	char *copyarena;		/* .data copies + header scratch */
+	u64 copyarena_sz;
+
+	/* jemalloc decay save/restore */
+	unsigned narenas;
+	ssize_t saved_dirty[256], saved_muzzy[256];
+	bool purge_disabled;
+
+	u64 buf_bytes;			/* BUF: pre-image buffer size */
+
+	/* parallel freeze: freeze threads pull 32 MiB pieces of WP ranges */
+	int fz_threads;			/* per snapshot (THREADS n) */
+	int default_threads;		/* module arg THREADS, default 1 */
+	volatile int fz_seq;		/* futex: new freeze work */
+	volatile int fz_pending;	/* futex: workers still running */
+	volatile u32 fz_next;
+	volatile int fz_err;
+	u32 npieces;
+	u64 piece_start[FZ_MAX_PIECES], piece_len[FZ_MAX_PIECES];
 
 	struct stats st;
 };
 
+/*
+ * All mutable state lives in MAP_SHARED mappings: they are not part of
+ * the snapshot (only rw-p mappings are), so threads that run while the
+ * heap is write-protected never fault on it.  Backends keep their own
+ * state the same way (shmalloc() at load).
+ */
 extern struct state *S;			/* set once at load */
 extern char *mapsbuf;			/* MAP_SHARED, /proc/self/maps */
 
@@ -63,5 +140,10 @@ u64 now_ns(void);
 void *shmalloc(size_t sz, bool populate);
 void set_err(const char *what, int err);
 int read_maps(size_t *lenp);
+int futex_wait(volatile int *addr, int val);
+int futex_wake(volatile int *addr);
+int spawn(void *(*fn)(void *), void *arg);
+/* store a captured pre-image (or what is known about it) in the image */
+void apply_rec(const struct snap_rec *h, const void *data);
 
 #endif
